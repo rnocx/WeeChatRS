@@ -315,30 +315,16 @@ impl WeeChatApp {
                     self.notify_highlight(&full_id, &buf_name, &notify_prefix, &notify_message);
                 }
             }
-            BackendEvent::NicklistLoaded { buffer_id, mut nicks } => {
+            BackendEvent::NicklistLoaded { buffer_id, nicks } => {
                 let full_id = format!("{}/{}", conn_prefix, buffer_id);
-                nicks.sort_by(|a, b| {
-                    fn rank(p: &str) -> u8 {
-                        if p.contains('~') { 0 }
-                        else if p.contains('&') { 1 }
-                        else if p.contains('@') { 2 }
-                        else if p.contains('%') { 3 }
-                        else if p.contains('+') { 4 }
-                        else { 5 }
-                    }
-                    rank(&a.prefix).cmp(&rank(&b.prefix))
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                });
                 if let Some(buf) = self.buffer_by_id_mut(&full_id) {
-                    buf.nicks = Arc::new(nicks);
+                    buf.set_nicks(nicks);
                 }
             }
             BackendEvent::NickAdded { buffer_id, nick } => {
                 let full_id = format!("{}/{}", conn_prefix, buffer_id);
                 if let Some(buf) = self.buffer_by_id_mut(&full_id) {
-                    if !buf.nicks.iter().any(|n| n.name == nick.name) {
-                        Arc::make_mut(&mut buf.nicks).push(nick);
-                    }
+                    buf.add_nick(nick);
                 }
             }
             BackendEvent::NickRemoved { buffer_id, nick_name } => {
@@ -577,10 +563,7 @@ impl WeeChatApp {
                         let full_id = format!("{}/{}", conn_prefix, raw_id);
                         if let Some(nick) = resp.body.as_ref().and_then(|b| b.as_object()).and_then(Self::parse_nick_obj) {
                             if let Some(buf) = self.buffer_by_id_mut(&full_id) {
-                                if !buf.nicks.iter().any(|n| n.name == nick.name) {
-                                    Arc::make_mut(&mut buf.nicks).push(nick);
-                                    Arc::make_mut(&mut buf.nicks).sort_by_key(|a| a.name.to_lowercase());
-                                }
+                                buf.add_nick(nick);
                             }
                         }
                     }
@@ -600,12 +583,7 @@ impl WeeChatApp {
                         let full_id = format!("{}/{}", conn_prefix, raw_id);
                         if let Some(updated) = resp.body.as_ref().and_then(|b| b.as_object()).and_then(Self::parse_nick_obj) {
                             if let Some(buf) = self.buffer_by_id_mut(&full_id) {
-                                if let Some(existing) = Arc::make_mut(&mut buf.nicks).iter_mut().find(|n| n.name == updated.name) {
-                                    *existing = updated;
-                                } else {
-                                    Arc::make_mut(&mut buf.nicks).push(updated);
-                                    Arc::make_mut(&mut buf.nicks).sort_by_key(|a| a.name.to_lowercase());
-                                }
+                                buf.upsert_nick(updated);
                             }
                         }
                     }
@@ -1176,7 +1154,7 @@ impl WeeChatApp {
             let mut nicks = Vec::new();
             self.extract_nicks(body, &mut nicks);
             if let Some(buffer) = self.buffer_by_id_mut(&full_buffer_id) {
-                buffer.nicks = Arc::new(nicks);
+                buffer.set_nicks(nicks);
             }
         }
     }

@@ -89,6 +89,54 @@ pub struct Buffer {
     pub visit_start_marker_id: Option<String>,
 }
 
+/// Rank of a nick prefix: `~ & @ % +` first, plain users last. WeeChat puts the
+/// highest mode first in the prefix, so only the first non-blank char counts.
+fn nick_rank(prefix: &str) -> u8 {
+    match prefix.chars().find(|c| !c.is_whitespace()) {
+        Some('~') => 0,
+        Some('&') => 1,
+        Some('@') => 2,
+        Some('%') => 3,
+        Some('+') => 4,
+        _ => 5,
+    }
+}
+
+/// Nick list order: by rank, then case-insensitive name.
+fn nick_cmp(a: &Nick, b: &Nick) -> std::cmp::Ordering {
+    nick_rank(&a.prefix)
+        .cmp(&nick_rank(&b.prefix))
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+impl Buffer {
+    /// Replace the whole nick list (sorted).
+    pub fn set_nicks(&mut self, mut nicks: Vec<Nick>) {
+        nicks.sort_by(nick_cmp);
+        self.nicks = Arc::new(nicks);
+    }
+
+    /// Insert or replace a nick, keeping the list sorted. Use this for every
+    /// incremental nick change so no caller has to sort.
+    pub fn upsert_nick(&mut self, nick: Nick) {
+        let nicks = Arc::make_mut(&mut self.nicks);
+        if let Some(i) = nicks.iter().position(|n| n.name == nick.name) {
+            nicks.remove(i);
+        }
+        let pos = nicks.partition_point(|n| nick_cmp(n, &nick).is_lt());
+        nicks.insert(pos, nick);
+    }
+
+    /// Insert a nick only if it isn't present yet. Returns whether it was added.
+    pub fn add_nick(&mut self, nick: Nick) -> bool {
+        if self.nicks.iter().any(|n| n.name == nick.name) {
+            return false;
+        }
+        self.upsert_nick(nick);
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Line {
@@ -210,7 +258,49 @@ pub fn nick_color_slot(name: &str) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::WeeChatResponse;
+    use super::{Buffer, Nick, WeeChatResponse};
+
+    fn nick(prefix: &str, name: &str) -> Nick {
+        Nick { name: name.into(), prefix: prefix.into(), color_ansi: String::new(), away: false }
+    }
+
+    fn order(buffer: &Buffer) -> Vec<String> {
+        buffer.nicks.iter().map(|n| format!("{}{}", n.prefix.trim(), n.name)).collect()
+    }
+
+    #[test]
+    fn nick_list_sorts_by_rank_then_name() {
+        let mut buffer = Buffer::default();
+        buffer.set_nicks(vec![nick(" ", "zed"), nick("+", "Bob"), nick("@", "carol"), nick("~", "owner"), nick("@", "Alice"), nick(" ", "amy")]);
+        assert_eq!(order(&buffer), ["~owner", "@Alice", "@carol", "+Bob", "amy", "zed"]);
+    }
+
+    #[test]
+    fn only_the_highest_mode_counts() {
+        let mut buffer = Buffer::default();
+        buffer.set_nicks(vec![nick("+", "voiced"), nick("@+", "op")]);
+        assert_eq!(order(&buffer), ["@+op", "+voiced"]);
+    }
+
+    #[test]
+    fn a_joining_nick_lands_in_its_place() {
+        let mut buffer = Buffer::default();
+        buffer.set_nicks(vec![nick("@", "carol"), nick(" ", "amy"), nick(" ", "zed")]);
+        assert!(buffer.add_nick(nick("@", "bob")));
+        assert!(buffer.add_nick(nick(" ", "mia")));
+        assert!(!buffer.add_nick(nick("@", "mia")), "a nick already listed is left alone");
+        assert_eq!(order(&buffer), ["@bob", "@carol", "amy", "mia", "zed"]);
+    }
+
+    #[test]
+    fn a_mode_change_moves_the_nick() {
+        let mut buffer = Buffer::default();
+        buffer.set_nicks(vec![nick("@", "carol"), nick(" ", "amy"), nick(" ", "zed")]);
+        buffer.upsert_nick(nick("@", "zed"));
+        assert_eq!(order(&buffer), ["@carol", "@zed", "amy"]);
+        buffer.upsert_nick(nick(" ", "carol"));
+        assert_eq!(order(&buffer), ["@zed", "amy", "carol"]);
+    }
 
     #[test]
     fn buffer_id_in_float_notation_is_accepted() {
