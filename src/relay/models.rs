@@ -127,6 +127,19 @@ impl Buffer {
         nicks.insert(pos, nick);
     }
 
+    /// Rename `old_name` to `nick.name`. The nick keeps its prefix and away
+    /// status, because the backend renaming it may not track them, and moves to
+    /// its new place in the order. A nick that wasn't listed is added as given.
+    pub fn rename_nick(&mut self, old_name: &str, mut nick: Nick) {
+        let nicks = Arc::make_mut(&mut self.nicks);
+        if let Some(i) = nicks.iter().position(|n| n.name.eq_ignore_ascii_case(old_name)) {
+            let old = nicks.remove(i);
+            nick.prefix = old.prefix;
+            nick.away = old.away;
+        }
+        self.upsert_nick(nick);
+    }
+
     /// Insert a nick only if it isn't present yet. Returns whether it was added.
     pub fn add_nick(&mut self, nick: Nick) -> bool {
         if self.nicks.iter().any(|n| n.name == nick.name) {
@@ -259,6 +272,7 @@ pub fn nick_color_slot(name: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{Buffer, Nick, WeeChatResponse};
+    use std::sync::Arc;
 
     fn nick(prefix: &str, name: &str) -> Nick {
         Nick { name: name.into(), prefix: prefix.into(), color_ansi: String::new(), away: false }
@@ -290,6 +304,20 @@ mod tests {
         assert!(buffer.add_nick(nick(" ", "mia")));
         assert!(!buffer.add_nick(nick("@", "mia")), "a nick already listed is left alone");
         assert_eq!(order(&buffer), ["@bob", "@carol", "amy", "mia", "zed"]);
+    }
+
+    #[test]
+    fn a_renamed_nick_keeps_its_mode_and_away() {
+        let mut buffer = Buffer::default();
+        buffer.set_nicks(vec![nick("@", "carol"), nick("@", "zed"), nick(" ", "amy")]);
+        Arc::make_mut(&mut buffer.nicks)[1].away = true;
+        buffer.rename_nick("ZED", nick("", "bob"));
+        assert_eq!(order(&buffer), ["@bob", "@carol", "amy"]);
+        assert!(buffer.nicks[0].away);
+        buffer.rename_nick("amy", nick("", "Amy"));
+        assert_eq!(order(&buffer), ["@bob", "@carol", "Amy"]);
+        buffer.rename_nick("stranger", nick("", "newcomer"));
+        assert_eq!(order(&buffer), ["@bob", "@carol", "Amy", "newcomer"]);
     }
 
     #[test]

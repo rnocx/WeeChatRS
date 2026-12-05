@@ -44,6 +44,14 @@ pub enum BackendEvent {
         buffer_id: String,
         nick_name: String,
     },
+    /// A nick in a buffer's nicklist changed its name. `nick` carries the new
+    /// name and colour. The prefix and away status stay as they were, since the
+    /// backend may not know them.
+    NickRenamed {
+        buffer_id: String,
+        old_name: String,
+        nick: Nick,
+    },
     /// A nick's away status changed.
     NickAwayChanged {
         buffer_id: String,

@@ -464,6 +464,7 @@ fn network_event(
         BackendEvent::NicklistLoaded { buffer_id, nicks } => BackendEvent::NicklistLoaded { buffer_id: id(buffer_id), nicks },
         BackendEvent::NickAdded { buffer_id, nick } => BackendEvent::NickAdded { buffer_id: id(buffer_id), nick },
         BackendEvent::NickRemoved { buffer_id, nick_name } => BackendEvent::NickRemoved { buffer_id: id(buffer_id), nick_name },
+        BackendEvent::NickRenamed { buffer_id, old_name, nick } => BackendEvent::NickRenamed { buffer_id: id(buffer_id), old_name, nick },
         BackendEvent::NickAwayChanged { buffer_id, nick_name, away } => BackendEvent::NickAwayChanged { buffer_id: id(buffer_id), nick_name, away },
         BackendEvent::ActivityChanged { buffer_id, activity, unread_count, markread_ts } => BackendEvent::ActivityChanged { buffer_id: id(buffer_id), activity, unread_count, markread_ts },
         BackendEvent::TopicChanged { buffer_id, topic } => BackendEvent::TopicChanged { buffer_id: id(buffer_id), topic },

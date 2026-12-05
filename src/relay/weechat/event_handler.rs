@@ -333,6 +333,12 @@ impl WeeChatApp {
                     Arc::make_mut(&mut buf.nicks).retain(|n| !n.name.eq_ignore_ascii_case(&nick_name));
                 }
             }
+            BackendEvent::NickRenamed { buffer_id, old_name, nick } => {
+                let full_id = format!("{}/{}", conn_prefix, buffer_id);
+                if let Some(buf) = self.buffer_by_id_mut(&full_id) {
+                    buf.rename_nick(&old_name, nick);
+                }
+            }
             BackendEvent::NickAwayChanged { buffer_id, nick_name, away } => {
                 let full_id = format!("{}/{}", conn_prefix, buffer_id);
                 if let Some(buf) = self.buffer_by_id_mut(&full_id) {

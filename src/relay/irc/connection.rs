@@ -1407,8 +1407,7 @@ fn translate_message(msg: &IrcMessage, session: &mut Session, line_counter: &mut
                 if nicks.remove(&old_nick.to_lowercase()) { nicks.insert(new_nick.to_lowercase()); }
             }
             for chan in buffers {
-                events.push(BackendEvent::NickRemoved { buffer_id: chan.clone(), nick_name: old_nick.clone() });
-                events.push(BackendEvent::NickAdded { buffer_id: chan.clone(), nick: Nick { name: new_nick.clone(), prefix: String::new(), color_ansi: nick_color_ansi(&new_nick), away: false } });
+                events.push(BackendEvent::NickRenamed { buffer_id: chan.clone(), old_name: old_nick.clone(), nick: Nick { name: new_nick.clone(), prefix: String::new(), color_ansi: nick_color_ansi(&new_nick), away: false } });
                 *line_counter += 1;
                 events.push(BackendEvent::LineAdded { buffer_id: chan, line: make_presence_line(&line_counter.to_string(), presence::nick_change(&old_nick, &new_nick), timestamp_from_msg(msg), PresenceKind::Nick(new_nick.clone()), &old_nick) });
             }
@@ -2550,6 +2549,7 @@ mod tests {
                 .filter_map(|e| match e {
                     BackendEvent::LineAdded { buffer_id, .. } => Some((buffer_id, "line")),
                     BackendEvent::NickRemoved { buffer_id, .. } => Some((buffer_id, "removed")),
+                    BackendEvent::NickRenamed { buffer_id, .. } => Some((buffer_id, "renamed")),
                     BackendEvent::NickAwayChanged { buffer_id, .. } => Some((buffer_id, "away")),
                     _ => None,
                 })
@@ -2578,7 +2578,7 @@ mod tests {
         assert!(go(&mut session, ":stranger!x@h QUIT :bye").is_empty());
 
         // A nick change follows the nick, in the member list too.
-        assert_eq!(go(&mut session, ":dave!d@h NICK davey").len(), 2);
+        assert_eq!(go(&mut session, ":dave!d@h NICK davey"), [("#b".to_string(), "renamed"), ("#b".to_string(), "line")]);
         assert_eq!(go(&mut session, ":davey!d@h PART #b").len(), 2);
         assert!(go(&mut session, ":davey!d@h QUIT :bye").is_empty());
 
