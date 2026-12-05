@@ -61,20 +61,12 @@ jobs:
           python3 -m venv ~/zigbuild
           ~/zigbuild/bin/pip install --quiet cargo-zigbuild==0.24.0 ziglang==0.16.0
           echo ~/zigbuild/bin >> "$GITHUB_PATH"
-      - run: cargo zigbuild --release --no-default-features --target ${{ matrix.arch }}-unknown-linux-gnu.2.28
-      # The Injected sign-in window, which links WebKitGTK 4.1: built natively on
-      # Ubuntu 22.04, like docker/Dockerfile.linux-login; it then needs glibc 2.34.
-      - name: Build the login helper
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev
-          cargo build --release --locked --bin weechat-rs-login
-          strip target/release/weechat-rs-login
+      - run: cargo zigbuild --release --target ${{ matrix.arch }}-unknown-linux-gnu.2.28
       - name: Package
         run: |
           mkdir -p out
           packaging/linux/package.sh target/${{ matrix.arch }}-unknown-linux-gnu/release/weechat-rs \
-            ${{ matrix.arch }} ${{ needs.version.outputs.version }} out target/release/weechat-rs-login
+            ${{ matrix.arch }} ${{ needs.version.outputs.version }} out
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
@@ -102,10 +94,8 @@ jobs:
       - name: Package
         run: |
           mkdir -p out
-          # A MinGW build links to WebView2Loader.dll; Windows won't start it without.
-          loader=$(ls -t target/x86_64-pc-windows-gnu/release/build/webview2-com-sys-*/out/x64/WebView2Loader.dll | head -1)
           zip -j "out/WeeChatRS-${{ needs.version.outputs.version }}-windows-x86_64.zip" \
-            target/x86_64-pc-windows-gnu/release/weechat-rs.exe "$loader"
+            target/x86_64-pc-windows-gnu/release/weechat-rs.exe
       - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64

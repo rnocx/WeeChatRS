@@ -1,6 +1,7 @@
 //! Typing indicators: who is typing in the open buffer, and telling the others
-//! when we are. IRC takes them as IRCv3 `+typing` tags, Injected has its own
-//! events, and the WeeChat relay carries neither.
+//! when we are. IRC takes them as IRCv3 `+typing` tags. Injected's API only
+//! reports other people typing, so nothing is sent there. The WeeChat relay needs
+//! relay API 0.7.0 for them.
 
 use std::time::{Duration, Instant};
 

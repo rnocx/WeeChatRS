@@ -43,11 +43,6 @@ async fn run() -> eframe::Result<()> {
     if let Some(code) = ui::ssh_tunnel::askpass_main() {
         std::process::exit(code);
     }
-    #[cfg(feature = "injected-web-login")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--injected-login")) {
-        if relay::injected::web_window::run().is_err() { std::process::exit(1); }
-        return Ok(());
-    }
     env_logger::init();
 
     // Before the window exists, so the compositor can match app_id to the desktop entry.

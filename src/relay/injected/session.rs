@@ -1,5 +1,8 @@
+//! One session with Injected's public API: the event stream in, REST calls out.
+//! `State` turns events and answers into what the UI shows, and queues the calls it
+//! needs. `session` runs the stream and the lanes that make those calls.
 use super::{
-    protocol::{self, Packet},
+    api::{self, ApiError, Call, LaneKind, Method},
     Command, InjectedConfig,
 };
 use crate::relay::irc::connection::{ctcp, ctcp_query_text, ctcp_reply_text, expand_irc_command, irc_to_ansi, list_command, nick_color_ansi, topic_set_by};
@@ -9,7 +12,6 @@ use crate::relay::{
     models::{Buffer, BufferActivity, Line, ListedChannel, Nick, PresenceKind},
 };
 use chrono::{DateTime, Utc};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -20,7 +22,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
 
 type Tx = mpsc::UnboundedSender<BackendEvent>;
 fn emit(tx: &Tx, ctx: &egui::Context, event: BackendEvent) {
@@ -130,19 +131,79 @@ fn nick(v: &Value) -> Nick {
     }
 }
 
-struct Pending {
-    at: tokio::time::Instant,
-    request: Request,
-}
-enum Request {
-    History { id: String },
-    /// A message we sent and already show.
-    Echo { id: String },
-    Sync,
-    Action,
+/// Longest message text the API takes in one call, in UTF-8 bytes.
+const TEXT_MAX: usize = 400;
+/// Longest raw line the API takes.
+const RAW_MAX: usize = 510;
+/// Calls queued or running at once; more are refused.
+const INFLIGHT_MAX: usize = 256;
+/// How long after a mode change its channel is read again.
+const MODE_SETTLE: Duration = Duration::from_secs(2);
+
+fn is_channel(target: &str) -> bool {
+    target.starts_with(['#', '&', '!', '+'])
 }
 
-struct State {
+/// `text` in pieces of at most `max` bytes, cut at a space when one is near the end
+/// of a piece, and never inside a character.
+fn pieces(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(space) = rest[..cut].rfind(' ').filter(|&i| i > cut / 2) {
+            cut = space + 1;
+        }
+        out.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    if !rest.is_empty() || out.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
+/// What a call was for, handed back with its answer.
+#[derive(Debug)]
+pub(super) enum Request {
+    /// A network's channels with their topics and modes. `initial` closes the
+    /// buffers of channels no longer in the list.
+    Channels { server: String, initial: bool },
+    ReadState { server: String },
+    History { id: String, older: bool },
+    Members { id: String },
+    /// A message we sent and already show.
+    Echo,
+    Read { id: String },
+    /// Join, part, raw and the like: their outcome comes as events.
+    Action,
+    /// `GET /me`, timed for the lag display.
+    Ping { sent: std::time::Instant },
+}
+
+/// Words for a refused call. Injected's own message isn't shown: it could quote the
+/// line that was sent, and that could hold a password.
+fn failure_text(request: &Request, error: &ApiError) -> &'static str {
+    match (request, error.code()) {
+        (_, "not_connected") => "That network isn't connected to IRC. Use /connect in its server buffer.",
+        (_, "insufficient_scope") => "The Injected API token lacks the scope for that. /connect, /reconnect and /disconnect need the manage scope.",
+        (_, "plan_limit") => "Your Injected plan doesn't allow that.",
+        (_, "rate_limited") => "Injected's rate limit was reached. Wait a minute and try again.",
+        (_, "already_connected") => "That network is already connected.",
+        (_, "bouncer_enabled") => "Injected refused that because the network has its bouncer turned on.",
+        (_, "worker_error") => "Injected couldn't reach its IRC worker. Try again shortly.",
+        (_, "not_found") => "Injected doesn't know that network or conversation.",
+        (Request::Echo, _) => "Injected rejected a message you sent, so it was not delivered. Its line stays in the buffer.",
+        (Request::History { .. }, _) => "Injected could not load the history of that buffer.",
+        (_, _) if matches!(error, ApiError::Network) => "Could not reach Injected.",
+        _ => "Injected rejected the request.",
+    }
+}
+
+pub(super) struct State {
     tx: Tx,
     ctx: egui::Context,
     servers: HashMap<String, Value>,
@@ -163,20 +224,27 @@ struct State {
     read_lines: HashMap<String, VecDeque<(i64, bool)>>,
     /// The read state last sent per buffer, so a sync that changes nothing sends nothing.
     read_state: HashMap<String, (BufferActivity, u32, i64)>,
-    lastseen: serde_json::Map<String, Value>,
-    pending: HashMap<u64, Pending>,
+    /// Each buffer's read marker in ms, as Injected keeps it.
+    lastseen: HashMap<String, i64>,
     history_inflight: HashSet<String>,
     /// Buffers whose latest history has been asked for. Live events keep them
     /// current, so switching to one doesn't fetch it again.
     history_loaded: HashSet<String>,
-    out: VecDeque<String>,
-    sync_ready: bool,
-    pending_reads: HashSet<String>,
-    next_ack: u64,
+    /// Where older history starts, per buffer: Injected's cursor, or None when
+    /// there is nothing older.
+    cursors: HashMap<String, Option<String>>,
+    /// Member lists and channel lists already asked for, so a burst of mode
+    /// changes asks once.
+    refreshing: HashSet<String>,
+    /// Channels whose modes changed, and since when. Read again a little later, so a
+    /// burst of changes costs one refresh.
+    mode_changed: HashMap<String, tokio::time::Instant>,
+    pub(super) out: VecDeque<Call<Request>>,
+    inflight: usize,
     sequence: u64,
 }
 impl State {
-    fn new(tx: Tx, ctx: egui::Context, servers: Vec<Value>) -> Self {
+    pub(super) fn new(tx: Tx, ctx: egui::Context, networks: Vec<Value>) -> Self {
         let mut state = Self {
             tx,
             ctx,
@@ -193,19 +261,20 @@ impl State {
             latest: HashMap::new(),
             read_lines: HashMap::new(),
             read_state: HashMap::new(),
-            lastseen: serde_json::Map::new(),
-            pending: HashMap::new(),
+            lastseen: HashMap::new(),
             history_inflight: HashSet::new(),
             history_loaded: HashSet::new(),
+            cursors: HashMap::new(),
+            refreshing: HashSet::new(),
+            mode_changed: HashMap::new(),
             out: VecDeque::new(),
-            sync_ready: false,
-            pending_reads: HashSet::new(),
-            next_ack: 0,
+            inflight: 0,
             sequence: 0,
         };
-        for v in servers {
+        for v in networks {
             if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
-                state.nicks.insert(id.into(), string(&v, "nickname").into());
+                let nick = Some(string(&v["state"], "nickname")).filter(|n| !n.is_empty()).unwrap_or(string(&v, "nickname"));
+                state.nicks.insert(id.into(), nick.into());
                 state.servers.insert(id.into(), v);
             }
         }
@@ -219,36 +288,41 @@ impl State {
         }
         emit(&self.tx, &self.ctx, e);
     }
-    fn request(&mut self, name: &str, value: Value, request: Request) {
-        // Bound memory even if the remote service stops acknowledging commands.
-        if self.pending.len() >= 256 {
-            self.emit(BackendEvent::Error(
-                "Injected has too many pending requests; try again shortly.".into(),
-            ));
+    /// Queue a call. False when too many are waiting already.
+    #[allow(clippy::too_many_arguments)]
+    fn call(&mut self, lane: LaneKind, method: Method, path: &[&str], query: Vec<(&'static str, String)>, body: Option<Value>, urgent: bool, tag: Request) -> bool {
+        if self.inflight >= INFLIGHT_MAX {
+            // Background loading that doesn't fit is left for when the buffer is opened.
+            if urgent {
+                self.emit(BackendEvent::Error("Injected has too many pending requests; try again shortly.".into()));
+            }
+            return false;
+        }
+        self.inflight += 1;
+        self.out.push_back(Call {
+            lane,
+            method,
+            path: path.iter().map(|s| s.to_string()).collect(),
+            query,
+            body,
+            urgent,
+            tag,
+        });
+        true
+    }
+    fn get(&mut self, path: &[&str], query: Vec<(&'static str, String)>, urgent: bool, tag: Request) -> bool {
+        self.call(LaneKind::Read, Method::Get, path, query, None, urgent, tag)
+    }
+    /// `POST /networks/{server}/{action}`, which goes to IRC.
+    fn post(&mut self, server: &str, action: &str, body: Option<Value>, tag: Request) -> bool {
+        self.call(LaneKind::Irc, Method::Post, &["networks", server, action], vec![], body, true, tag)
+    }
+    fn raw(&mut self, server: &str, line: String) {
+        if line.len() > RAW_MAX {
+            self.emit(BackendEvent::Error("That command is too long for one IRC line.".into()));
             return;
         }
-        self.next_ack += 1;
-        self.pending.insert(
-            self.next_ack,
-            Pending {
-                at: tokio::time::Instant::now(),
-                request,
-            },
-        );
-        self.out
-            .push_back(protocol::event(name, value, Some(self.next_ack)));
-    }
-    fn sync(&mut self) {
-        self.next_ack += 1;
-        self.pending.insert(
-            self.next_ack,
-            Pending {
-                at: tokio::time::Instant::now(),
-                request: Request::Sync,
-            },
-        );
-        self.out
-            .push_back(protocol::no_arg_event("sync:get", self.next_ack));
+        self.post(server, "raw", Some(json!({"line":line})), Request::Action);
     }
     /// A line of our own in the network's server buffer.
     fn status_line(&mut self, server: &str, text: String) {
@@ -265,7 +339,7 @@ impl State {
         }
         let kind = if target == "@status" {
             "server"
-        } else if target.starts_with(['#', '&', '!', '+']) {
+        } else if is_channel(target) {
             "channel"
         } else {
             "private"
@@ -290,10 +364,7 @@ impl State {
             activity: BufferActivity::None,
             unread_count: 0,
             last_read_id: None,
-            last_markread_ts: self
-                .lastseen
-                .get(&format!("{}:{}", server, target.to_lowercase()))
-                .and_then(timestamp),
+            last_markread_ts: self.lastseen.get(&id).copied().and_then(DateTime::from_timestamp_millis),
             topic: String::new(),
             modes: String::new(),
             hidden: false,
@@ -307,23 +378,49 @@ impl State {
         self.emit(BackendEvent::BufferOpened(b));
         id
     }
-    fn ready(&mut self) {
+    /// The stream is open: show the networks and load what the stream won't send
+    /// again. Events aren't replayed, and channels-sync only comes when a network
+    /// connects, so channels already joined are read over REST.
+    pub(super) fn ready(&mut self) {
         self.emit(BackendEvent::Connected);
-        self.out.push_back(protocol::event(
-            "client:state",
-            json!({"active":true}),
-            None,
-        ));
-        self.sync();
-        let servers: Vec<_> = self.servers.keys().cloned().collect();
-        for server in servers {
+        let mut servers: Vec<_> = self.servers.iter().map(|(id, v)| (id.clone(), string(&v["state"], "status").to_owned())).collect();
+        servers.sort();
+        for (server, status) in servers {
             self.open(&server, "@status");
+            self.report_nick(&server);
+            match status.as_str() {
+                "connected" => {
+                    self.get(&["networks", &server, "read-state"], vec![], false, Request::ReadState { server: server.clone() });
+                    self.get(&["networks", &server, "channels"], vec![], false, Request::Channels { server: server.clone(), initial: true });
+                }
+                "disconnected" => self.status_line(&server, "Network disconnected. Use /connect here to connect it.".into()),
+                "" => {}
+                status => self.status_line(&server, format!("Network {status}")),
+            }
         }
-        self.emit(BackendEvent::ConnLog("Injected session authenticated. Saved networks loaded; use /connect in a network's server buffer if it is offline.".into()));
+        self.emit(BackendEvent::ConnLog("Connected to Injected's API. Your saved networks are loaded; use /connect in a network's server buffer if it is offline.".into()));
     }
-    fn history(&mut self, id: &str, count: usize, before: Option<i64>) {
-        // The UI calls fetch_lines immediately after fetch_lines_before. Coalesce
-        // that pair rather than issuing an overlapping latest-history request.
+    /// Every second: refresh the channels whose modes settled.
+    pub(super) fn tick(&mut self, now: tokio::time::Instant) {
+        let due: Vec<String> = self.mode_changed.iter().filter(|(_, since)| now - **since >= MODE_SETTLE).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            self.mode_changed.remove(&id);
+            if let Some((server, _)) = self.buffers.get(&id).cloned() {
+                self.members(&id, false);
+                self.refresh_channels(&server);
+            }
+        }
+    }
+    pub(super) fn ping(&mut self) {
+        let sent = std::time::Instant::now();
+        if self.get(&["me"], vec![], true, Request::Ping { sent }) {
+            self.emit(BackendEvent::Lag { buffer_id: None, lag: crate::relay::backend::Lag::Waiting(sent) });
+        }
+    }
+    /// The newest history of `id`, or with `older` what comes before what's shown.
+    fn history(&mut self, id: &str, count: usize, older: bool, urgent: bool) {
+        // The UI calls fetch_lines right after fetch_lines_before. Coalesce that pair
+        // rather than asking for overlapping history.
         if self.history_inflight.contains(id) {
             return;
         }
@@ -331,18 +428,41 @@ impl State {
         else {
             return;
         };
-        let mut payload = json!({"serverId":server,"target":target,"limit":count.clamp(1,1000)});
-        if before.is_none() {
-            self.history_loaded.insert(id.into());
+        let mut query = vec![("target", target), ("limit", count.clamp(1, 500).to_string())];
+        match self.cursors.get(id).filter(|_| older) {
+            // Nothing older: end the loading at once.
+            Some(None) => {
+                self.emit(BackendEvent::LinesLoaded { buffer_id: id.into(), lines: vec![], is_prepend: true });
+                return;
+            }
+            Some(Some(cursor)) => query.push(("before", cursor.clone())),
+            None => {}
         }
-        if let Some(before) = before {
-            payload["before"] = json!(before);
+        if self.get(&["networks", &server, "messages"], query, urgent, Request::History { id: id.into(), older }) {
+            if !older {
+                self.history_loaded.insert(id.into());
+            }
+            self.history_inflight.insert(id.into());
         }
-        if self.pending.len() >= 256 {
+    }
+    /// A channel's member list, once at a time.
+    fn members(&mut self, id: &str, urgent: bool) {
+        let Some((server, target)) = self.buffers.get(id).cloned() else { return };
+        if !is_channel(&target) || !self.refreshing.insert(format!("members {id}")) {
             return;
         }
-        self.history_inflight.insert(id.into());
-        self.request("history:get", payload, Request::History { id: id.into() });
+        if !self.get(&["networks", &server, "members"], vec![("channel", target)], urgent, Request::Members { id: id.into() }) {
+            self.refreshing.remove(&format!("members {id}"));
+        }
+    }
+    /// A network's channels again, for their modes.
+    fn refresh_channels(&mut self, server: &str) {
+        if !self.refreshing.insert(format!("channels {server}")) {
+            return;
+        }
+        if !self.get(&["networks", server, "channels"], vec![], false, Request::Channels { server: server.into(), initial: false }) {
+            self.refreshing.remove(&format!("channels {server}"));
+        }
     }
     fn line(&mut self, id: &str, v: &Value, history: bool) -> Line {
         if history {
@@ -384,8 +504,7 @@ impl State {
                 .split(|c: char| !c.is_alphanumeric() && !"_-[]{}\\`^|".contains(c))
                 .any(|s| casefold(s) == casefold(own));
         // Live messages carry no ID and history has numeric ones, so the same message
-        // is known by its time, sender and text, live or from history; with the wire
-        // ID, history brought back lines already shown live.
+        // is known by its time, sender and text, live or from history.
         let ident = json!([ts.timestamp_millis(), casefold(who), text]).to_string();
         Line::new(ident, ts, prefix, text, true, highlight)
     }
@@ -402,6 +521,12 @@ impl State {
         self.members.get(id).is_some_and(|m| m.iter().any(|n| casefold(&n.name) == casefold(who)))
     }
     fn remember(&mut self, id: &str, line: &Line) -> bool {
+        self.record(id, line, true)
+    }
+    /// Remember a line, and say whether it's new. With `echoes`, a line that one we
+    /// sent already shows isn't; our own sends pass false, so sending the same
+    /// text twice shows it twice.
+    fn record(&mut self, id: &str, line: &Line, echoes: bool) -> bool {
         let key = (id.into(), line.id.clone());
         if !self.seen.insert(key.clone()) {
             return false;
@@ -418,7 +543,7 @@ impl State {
             .and_modify(|v| *v = (*v).max(ts))
             .or_insert(ts);
         if let Some(i) = self.local_echoes.iter().position(|(b, n, t, when)| {
-            b == id && n == &line.prefix && t == &line.message && ts.abs_diff(*when) <= 5000
+            echoes && b == id && n == &line.prefix && t == &line.message && ts.abs_diff(*when) <= 5000
         }) {
             self.local_echoes.remove(i);
             return false;
@@ -430,35 +555,38 @@ impl State {
         }
         true
     }
-    fn ack(&mut self, ack: u64, value: Value) {
-        let Some(pending) = self.pending.remove(&ack) else {
-            return;
-        };
-        let failed = value["ok"].as_bool() == Some(false)
-            || value["success"].as_bool() == Some(false)
-            || value["error"].as_str().is_some();
-        if failed {
-            // Do not log arbitrary server text: errors can contain credentials
-            // from an IRC command such as IDENTIFY or PASS.
-            let message = if matches!(pending.request, Request::Echo { .. }) {
-                "Injected rejected a message you sent, so it was not delivered. Its line stays in the buffer."
-            } else {
-                "Injected rejected the request. Check the network connection and account permissions."
-            };
-            self.emit(BackendEvent::Error(message.into()));
-            if let Request::History { id } = pending.request {
-                self.history_inflight.remove(&id);
-                self.emit(BackendEvent::LinesLoaded {
-                    buffer_id: id,
-                    lines: vec![],
-                    is_prepend: true,
-                });
-            }
-            return;
+    /// The answer to a call this state queued.
+    pub(super) fn reply(&mut self, request: Request, result: Result<Value, ApiError>) {
+        self.inflight = self.inflight.saturating_sub(1);
+        match &request {
+            Request::Members { id } => { self.refreshing.remove(&format!("members {id}")); }
+            Request::Channels { server, initial: false } => { self.refreshing.remove(&format!("channels {server}")); }
+            _ => {}
         }
-        match pending.request {
-            Request::History { id } => {
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                match request {
+                    // Lag isn't measured this time; the next ping tries again.
+                    Request::Ping { .. } => return,
+                    Request::History { id, older } => {
+                        self.history_inflight.remove(&id);
+                        self.history_loaded.remove(&id);
+                        self.emit(BackendEvent::LinesLoaded { buffer_id: id, lines: vec![], is_prepend: true });
+                        self.emit(BackendEvent::Error(failure_text(&Request::History { id: String::new(), older }, &error).into()));
+                    }
+                    request => self.emit(BackendEvent::Error(failure_text(&request, &error).into())),
+                }
+                return;
+            }
+        };
+        match request {
+            Request::History { id, older } => {
                 self.history_inflight.remove(&id);
+                // The newest page again (after a reconnect) keeps where paging back got to.
+                if older || !self.cursors.contains_key(&id) {
+                    self.cursors.insert(id.clone(), value["nextBefore"].as_str().map(str::to_owned));
+                }
                 let mut lines = Vec::new();
                 if let Some(messages) = value["messages"].as_array() {
                     for message in messages {
@@ -475,126 +603,145 @@ impl State {
                     is_prepend: true,
                 });
             }
-            // Shown when sent, and the server's copy of it was dropped as a duplicate.
-            Request::Echo { .. } => {}
-            Request::Sync => {
-                self.merge_seen(&value["lastseen"]);
-                self.sync_ready = true;
-                let reads: Vec<_> = self.pending_reads.drain().collect();
-                for id in reads {
-                    self.command(Command::Read(id));
+            Request::Channels { server, initial } => {
+                let Some(channels) = value["channels"].as_array() else { return };
+                let mut current = HashSet::new();
+                for channel in channels {
+                    let name = string(channel, "name");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let id = self.open(&server, name);
+                    current.insert(id.clone());
+                    if let Some(topic) = channel["topic"].as_str() {
+                        self.emit(BackendEvent::TopicChanged { buffer_id: id.clone(), topic: irc_to_ansi(topic) });
+                    }
+                    if let Some(modes) = channel_info_modes(channel) {
+                        self.emit(BackendEvent::ModesChanged { buffer_id: id.clone(), modes });
+                    }
+                    if initial {
+                        if !self.history_loaded.contains(&id) {
+                            self.history(&id, 100, false, false);
+                        }
+                        if self.members.get(&id).is_none_or(|m| m.is_empty()) {
+                            self.members(&id, false);
+                        }
+                    }
+                }
+                if initial {
+                    let stale: Vec<_> = self.buffers.iter().filter(|(id, (s, t))| s == &server && is_channel(t) && !current.contains(*id)).map(|(id, _)| id.clone()).collect();
+                    for id in stale {
+                        self.close(&id);
+                    }
                 }
             }
-            Request::Action => {}
+            Request::Members { id } => {
+                if self.buffers.contains_key(&id) {
+                    if let Some(members) = value["members"].as_array() {
+                        self.users(&id, members);
+                    }
+                }
+            }
+            Request::ReadState { server } => {
+                if let Some(entries) = value["readState"].as_array() {
+                    for entry in entries {
+                        self.mark_seen(&server, string(entry, "target"), &entry["lastReadTimestamp"]);
+                    }
+                }
+                self.refresh_activity();
+            }
+            Request::Read { id } => {
+                if let Some((server, target)) = self.buffers.get(&id).cloned() {
+                    self.mark_seen(&server, &target, &value["lastReadTimestamp"]);
+                    self.refresh_activity();
+                }
+            }
+            Request::Ping { sent } => {
+                self.emit(BackendEvent::Lag { buffer_id: None, lag: crate::relay::backend::Lag::Measured(sent.elapsed()) });
+            }
+            // Shown when sent, and the server's copy of it was dropped as a duplicate.
+            Request::Echo | Request::Action => {}
         }
     }
-    fn merge_seen(&mut self, value: &Value) {
-        let Some(map) = value.as_object() else {
+    /// A read marker from Injected. Markers only move forward.
+    fn mark_seen(&mut self, server: &str, target: &str, ts: &Value) {
+        let Some(ts) = ts.as_i64() else { return };
+        if target.is_empty() {
             return;
-        };
-        for (key, value) in map {
-            let Some(ts) = value.as_i64() else {
-                continue;
-            };
-            let old = self.lastseen.get(key).and_then(Value::as_i64).unwrap_or(0);
-            self.lastseen.insert(key.clone(), json!(ts.max(old)));
         }
+        let id = buffer_id(server, target);
+        let old = self.lastseen.get(&id).copied().unwrap_or(0);
+        self.lastseen.insert(id, ts.max(old));
+    }
+    /// Each buffer's unread count and activity against its read marker, sent to the
+    /// UI where it changed.
+    fn refresh_activity(&mut self) {
         let mut changes = Vec::new();
-        for (id, (server, target)) in &self.buffers {
-            if let Some(ts) = self
-                .lastseen
-                .get(&format!("{}:{}", server, target.to_lowercase()))
-                .and_then(timestamp)
-            {
-                let (unread, highlight) = self
-                    .read_lines
-                    .get(id)
-                    .map(|lines| {
-                        lines
-                            .iter()
-                            .filter(|(when, _)| *when > ts.timestamp_millis())
-                            .fold((0u32, false), |(count, hl), (_, is_hl)| {
-                                (count + 1, hl || *is_hl)
-                            })
-                    })
-                    .unwrap_or((0, false));
-                let activity = if highlight {
-                    BufferActivity::Highlight
-                } else if unread > 0 {
-                    BufferActivity::Message
-                } else {
-                    BufferActivity::None
-                };
-                let state = (activity, unread, ts.timestamp_millis());
-                if self.read_state.get(id) != Some(&state) {
-                    changes.push((id.clone(), state, ts));
-                }
+        for id in self.buffers.keys() {
+            let Some(ts) = self.lastseen.get(id).copied() else { continue };
+            let (unread, highlight) = self
+                .read_lines
+                .get(id)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter(|(when, _)| *when > ts)
+                        .fold((0u32, false), |(count, hl), (_, is_hl)| (count + 1, hl || *is_hl))
+                })
+                .unwrap_or((0, false));
+            let activity = if highlight {
+                BufferActivity::Highlight
+            } else if unread > 0 {
+                BufferActivity::Message
+            } else {
+                BufferActivity::None
+            };
+            let state = (activity, unread, ts);
+            if self.read_state.get(id) != Some(&state) {
+                changes.push((id.clone(), state));
             }
         }
-        // Every settings sync, our own read updates' echo included, lands here.
-        for (id, state, ts) in changes {
+        for (id, state) in changes {
             self.read_state.insert(id.clone(), state);
             self.emit(BackendEvent::ActivityChanged {
                 buffer_id: id,
                 activity: state.0,
                 unread_count: state.1,
-                markread_ts: Some(ts),
+                markread_ts: DateTime::from_timestamp_millis(state.2),
             });
         }
     }
-    fn timeout_requests(&mut self) {
-        let expired: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, p)| p.at.elapsed() > Duration::from_secs(15))
-            .map(|(id, _)| *id)
-            .collect();
-        for ack in expired {
-            if let Some(p) = self.pending.remove(&ack) {
-                if let Request::History { id } = p.request {
-                    self.history_inflight.remove(&id);
-                    self.history_loaded.remove(&id);
-                    self.emit(BackendEvent::LinesLoaded {
-                        buffer_id: id,
-                        lines: vec![],
-                        is_prepend: true,
-                    });
-                }
-                self.emit(BackendEvent::Error(
-                    "Injected request timed out; it was not retried automatically.".into(),
-                ));
-            }
-        }
-    }
-    /// Our nick on `server`, for the menus. Whether we're an oper isn't known here.
+    /// Our nick on `server`, for the menus.
     fn report_nick(&self, server: &str) {
         let nick = self.nicks.get(server).cloned().unwrap_or_default();
-        self.emit(BackendEvent::ServerStatus { buffer_id: buffer_id(server, "@status"), status: ServerStatus { nick, ..Default::default() } });
+        let oper = self.servers.get(server).and_then(|v| v["state"]["isOper"].as_bool()).unwrap_or(false);
+        self.emit(BackendEvent::ServerStatus { buffer_id: buffer_id(server, "@status"), status: ServerStatus { nick, oper, ..Default::default() } });
     }
     fn send_chat(&mut self, server: &str, target: &str, text: &str, action: bool) {
         let id = self.open(server, target);
         let who = self.nicks.get(server).cloned().unwrap_or_default();
-        let line=self.line(&id,&json!({"nick":who,"message":text,"isAction":action,"timestamp":Utc::now().timestamp_millis()}),false);
-        // Show it now. The server's copy of it is dropped when it arrives, whether that
-        // is before or after the acknowledgement.
-        if self.remember(&id, &line) {
-            let now = line.timestamp.timestamp_millis();
-            self.local_echoes.retain(|(_, _, _, when)| now.abs_diff(*when) < 10_000);
-            self.local_echoes.push_back((id.clone(), line.prefix.clone(), line.message.clone(), now));
-            while self.local_echoes.len() > 256 {
-                self.local_echoes.pop_front();
+        // The API takes up to 400 bytes a message; longer text goes as several.
+        let now = Utc::now().timestamp_millis();
+        for (n, piece) in pieces(text, TEXT_MAX).into_iter().enumerate() {
+            if piece.is_empty() {
+                continue;
             }
-            self.emit(BackendEvent::LineAdded { buffer_id: id.clone(), line });
+            // A millisecond apart, so two equal pieces aren't taken for one line.
+            let line = self.line(&id, &json!({"nick":who,"message":piece,"isAction":action,"timestamp":now + n as i64}), false);
+            // Show it now. The server's copy of it is dropped when it arrives, whether
+            // that is before or after the answer to the call.
+            if self.record(&id, &line, false) {
+                let now = line.timestamp.timestamp_millis();
+                self.local_echoes.retain(|(_, _, _, when)| now.abs_diff(*when) < 120_000);
+                self.local_echoes.push_back((id.clone(), line.prefix.clone(), line.message.clone(), now));
+                while self.local_echoes.len() > 256 {
+                    self.local_echoes.pop_front();
+                }
+                self.emit(BackendEvent::LineAdded { buffer_id: id.clone(), line });
+            }
+            let kind = if action { "action" } else { "message" };
+            self.post(server, "messages", Some(json!({"target":target,"text":piece,"type":kind})), Request::Echo);
         }
-        self.request(
-            if action {
-                "irc:send-action"
-            } else {
-                "irc:send-message"
-            },
-            json!({"serverId":server,"target":target,"message":text}),
-            Request::Echo { id },
-        );
     }
     fn send(&mut self, id: &str, text: &str) {
         let Some((server, target)) = self.buffers.get(id).cloned() else {
@@ -611,160 +758,137 @@ impl State {
                 ));
                 return;
             }
-            self.send_chat(
-                &server,
-                &target,
-                if text.starts_with("//") {
-                    &text[1..]
-                } else {
-                    text
-                },
-                false,
-            );
+            self.send_chat(&server, &target, text.strip_prefix('/').filter(|_| text.starts_with("//")).unwrap_or(text), false);
             return;
         }
         let (command, args) = text[1..].split_once(' ').unwrap_or((&text[1..], ""));
         let args = args.trim();
         let (first, rest) = args.split_once(' ').unwrap_or((args, ""));
         match command.to_ascii_lowercase().as_str() {
-            "me" | "action" if !args.is_empty() && target!="@status" => self.send_chat(&server,&target,args,true),
-            "msg" | "privmsg" if !first.is_empty() && !rest.is_empty() => self.send_chat(&server,first,rest,false),
-            "query" if !first.is_empty() => { self.open(&server,first); if !rest.is_empty() { self.send_chat(&server,first,rest,false); } },
-            "join" | "j" if !first.is_empty() => self.request("irc:join-channel",json!({"serverId":server,"channel":first,"key":rest}),Request::Action),
-            "part" | "leave" => {
-                let (channel,reason)=if first.starts_with(['#','&','!','+']) {(first,rest)} else {(target.as_str(),args)};
-                if channel!="@status" { self.request("irc:part-channel",json!({"serverId":server,"channel":channel,"reason":reason}),Request::Action); }
+            "me" | "action" if !args.is_empty() && target != "@status" => self.send_chat(&server, &target, args, true),
+            "msg" | "privmsg" if !first.is_empty() && !rest.is_empty() => self.send_chat(&server, first, rest, false),
+            "query" if !first.is_empty() => { self.open(&server, first); if !rest.is_empty() { self.send_chat(&server, first, rest, false); } },
+            "join" | "j" if !first.is_empty() => {
+                let mut body = json!({"channel":first});
+                if !rest.is_empty() { body["key"] = json!(rest); }
+                self.post(&server, "join", Some(body), Request::Action);
             }
-            "close" if !target.starts_with(['#','&','!','+']) && target!="@status" => { self.buffers.remove(id); self.emit(BackendEvent::BufferClosed { buffer_id:id.into() }); }
+            "part" | "leave" => {
+                let (channel, reason) = if is_channel(first) { (first, rest) } else { (target.as_str(), args) };
+                if channel != "@status" {
+                    let mut body = json!({"channel":channel});
+                    if !reason.is_empty() { body["reason"] = json!(reason); }
+                    self.post(&server, "part", Some(body), Request::Action);
+                }
+            }
+            "close" if !is_channel(&target) && target != "@status" => { self.buffers.remove(id); self.emit(BackendEvent::BufferClosed { buffer_id: id.into() }); }
             "buffer" if args == "hide" || args == "unhide" => {
                 self.emit(BackendEvent::BufferHidden { buffer_id: id.into(), hidden: args == "hide" });
             }
-            "close" if target.starts_with(['#', '&', '!', '+']) => {
-                self.request("irc:part-channel", json!({"serverId":server,"channel":target}),Request::Action);
-            }
-            "connect" => { if let Some(config)=self.servers.get(&server).cloned() { self.request("irc:connect",config,Request::Action); } }
-            "reconnect" => self.request("irc:reconnect",json!(server),Request::Action),
-            "disconnect" | "quit" => self.request("irc:disconnect",json!(server),Request::Action),
-            "nick" if !args.is_empty() => self.request("irc:change-nick",json!({"serverId":server,"newNick":first}),Request::Action),
-            "topic" if !args.is_empty() && target!="@status" => self.request("irc:set-topic",json!({"serverId":server,"channel":target,"topic":args}),Request::Action),
-            "topic" if target.starts_with(['#','&','!','+']) => {
+            "close" if is_channel(&target) => { self.post(&server, "part", Some(json!({"channel":target})), Request::Action); }
+            "connect" => { self.post(&server, "connect", None, Request::Action); }
+            "reconnect" => { self.post(&server, "reconnect", None, Request::Action); }
+            "disconnect" | "quit" => { self.post(&server, "disconnect", None, Request::Action); }
+            "nick" if !args.is_empty() => { self.post(&server, "nick", Some(json!({"nick":first})), Request::Action); }
+            "topic" if !args.is_empty() && target != "@status" => { self.post(&server, "topic", Some(json!({"channel":target,"topic":args})), Request::Action); }
+            "topic" if is_channel(&target) => {
                 self.topic_queries.insert(id.to_string());
-                self.send_raw_to_channel(id, "TOPIC");
+                self.raw(&server, format!("TOPIC {target}"));
             }
-            "whois" if !first.is_empty() => self.request("irc:whois",json!({"serverId":server,"nick":first}),Request::Action),
-            "away" => self.request("irc:set-away",json!({"serverId":server,"message":args}),Request::Action),
-            "raw" | "quote" if !args.is_empty() => self.request("irc:send-raw",json!({"serverId":server,"raw":args}),Request::Action),
+            "whois" if !first.is_empty() => self.raw(&server, format!("WHOIS {first}")),
+            "away" => { self.post(&server, "away", Some(json!({"message":args})), Request::Action); }
+            "raw" | "quote" if !args.is_empty() => self.raw(&server, args.to_owned()),
             "ctcp" if !first.is_empty() && !rest.is_empty() => {
                 if let Some(wire) = expand_irc_command(&target, text) {
-                    self.request("irc:send-raw",json!({"serverId":server,"raw":wire}),Request::Action);
                     if let Some((kind, args)) = wire.split_once(" :").and_then(|(_, query)| ctcp(query)) {
                         let text = ctcp_query_text(first, &kind, args);
                         self.status_line(&server, text);
                     }
+                    self.raw(&server, wire);
                 }
             }
             // Anything else goes to the server as a raw line, as on the IRC backend:
             // /kick, /mode, /op, /invite, /notice, /who, /oper, /spamfilter and so on.
             _ => {
                 let wire = expand_irc_command(&target, text).unwrap_or_else(|| text[1..].to_string());
-                self.request("irc:send-raw", json!({"serverId":server,"raw":wire}), Request::Action);
+                self.raw(&server, wire);
             }
         }
     }
-    fn command(&mut self, command: Command) {
+    pub(super) fn command(&mut self, command: Command) {
         match command {
             Command::Send(id, text) => self.send(&id, &text),
             Command::List(id, min_users) => {
                 let Some((server, _)) = self.buffers.get(&id).cloned() else { return };
                 let line = list_command(self.elist.get(&server).map_or("", String::as_str), min_users);
                 self.listing.insert(server.clone(), Vec::new());
-                self.request("irc:send-raw",json!({"serverId":server,"raw":line}),Request::Action);
+                self.raw(&server, line);
             }
             // From the UI on every switch to a buffer: only what isn't there yet.
             // Fetching it again brought back lines and a nick list already shown.
-            Command::History(id, count, before) => {
-                if before.is_some() || !self.history_loaded.contains(&id) {
-                    self.history(&id, count, before);
+            Command::History(id, count, older) => {
+                if older || !self.history_loaded.contains(&id) {
+                    self.history(&id, count, older, true);
                 }
             }
             Command::Nicks(id) => {
                 if self.members.get(&id).is_none_or(|m| m.is_empty()) {
-                    self.names(&id);
+                    self.members(&id, true);
                 }
             }
             Command::Read(id) => {
-                if !self.sync_ready {
-                    self.pending_reads.insert(id);
+                let Some((server, target)) = self.buffers.get(&id).cloned() else { return };
+                let Some(ts) = self.latest.get(&id).copied() else { return };
+                if self.lastseen.get(&id).is_some_and(|seen| *seen >= ts) {
                     return;
                 }
-                if let (Some((server, target)), Some(ts)) =
-                    (self.buffers.get(&id), self.latest.get(&id))
-                {
-                    let key = format!("{}:{}", server, target.to_lowercase());
-                    let ts =
-                        (*ts).max(self.lastseen.get(&key).and_then(Value::as_i64).unwrap_or(0));
-                    self.lastseen.insert(key, json!(ts));
-                    self.request(
-                        "sync:set",
-                        json!({"key":"lastseen","value":self.lastseen}),
-                        Request::Action,
-                    );
-                }
-            }
-            Command::Typing(id, state) => {
-                let Some((server, target)) = self.buffers.get(&id).cloned() else { return };
-                if target == "@status" { return; }
-                // Fire and forget, like the official client's volatile emit.
-                self.out.push_back(protocol::event(
-                    "irc:send-typing",
-                    json!({"serverId":server,"target":target,"state":state.as_str()}),
-                    None,
-                ));
+                self.lastseen.insert(id.clone(), ts);
+                self.call(LaneKind::Read, Method::Put, &["networks", &server, "read-state"], vec![], Some(json!({"target":target,"lastReadTimestamp":ts})), false, Request::Read { id });
             }
             Command::Disconnect => {}
         }
     }
-    fn event(&mut self, name: &str, v: Value) {
+    pub(super) fn event(&mut self, name: &str, v: Value) {
         // RUST_LOG=weechat_rs::relay::injected=trace shows what Injected sends, to see
         // the shape of events this doesn't handle yet. It holds message text.
         if log::log_enabled!(log::Level::Trace) {
             let text = v.to_string();
             log::trace!("received {name}: {}", text.chars().take(400).collect::<String>());
         }
-        if name == "sync:update" {
-            if string(&v, "key") == "lastseen" {
-                self.merge_seen(&v["value"]);
-            }
-            return;
-        }
         let server = string(&v, "serverId").to_owned();
         if server.is_empty() {
             return;
         }
         match name {
-            "irc:event:connection-state"=> {
-                let who=string(&v,"nickname");
-                if !who.is_empty() { self.nicks.insert(server.clone(),who.into()); }
-                let id=self.open(&server,"@status");
+            "connection-state" => {
+                let who = string(&v, "nickname");
+                if !who.is_empty() { self.nicks.insert(server.clone(), who.into()); }
+                if let (Some(network), Some(oper)) = (self.servers.get_mut(&server), v["isOper"].as_bool()) {
+                    network["state"]["isOper"] = json!(oper);
+                }
+                self.open(&server, "@status");
                 self.report_nick(&server);
-                let status=string(&v,"status");
-                let line=Line::new(format!("state-{}",self.sequence),Utc::now(),"--".into(),format!("Network {}{}",status,if v["error"].is_string() {" (server reported an error)"} else {""}),true,false);
-                self.sequence+=1;
-                self.emit(BackendEvent::LineAdded {buffer_id:id,line});
+                let status = string(&v, "status");
+                let error = if v["error"].is_string() { " (server reported an error)" } else { "" };
+                self.status_line(&server, format!("Network {status}{error}"));
             }
-            "irc:event:typing" => {
+            "typing" => {
                 let (nick, target) = (string(&v, "nick"), string(&v, "target"));
                 let ours = self.nicks.get(&server).is_some_and(|n| casefold(n) == casefold(nick));
                 if nick.is_empty() || target.is_empty() || ours { return; }
                 // A channel's own buffer, or for a private message the sender's.
-                let conversation = if target.starts_with(['#', '&', '!', '+']) { target } else { nick };
+                let conversation = if is_channel(target) { target } else { nick };
                 // Anything but "active" means they stopped, as in the official client.
                 let state = if string(&v, "state") == "active" { TypingState::Active } else { TypingState::Done };
                 self.emit(BackendEvent::Typing { buffer_id: buffer_id(&server, conversation), nick: nick.into(), state });
             }
+            "read-state" => {
+                self.mark_seen(&server, string(&v, "target"), &v["lastReadTimestamp"]);
+                self.refresh_activity();
+            }
             // The server's own lines: the channel list we asked for, ELIST, and the
             // replies to a bare /topic.
-            "irc:event:raw"=> {
+            "raw" => {
                 let params: Vec<&str> = v["params"].as_array().map(|p| p.iter().filter_map(Value::as_str).map(str::trim_end).collect()).unwrap_or_default();
                 let command = string(&v, "command");
                 if command == "005" {
@@ -797,7 +921,7 @@ impl State {
                 let Some(channel) = params.get(1) else { return };
                 let id = buffer_id(&server, channel);
                 if !self.topic_queries.contains(&id) { return; }
-                let text = match string(&v, "command") {
+                let text = match command {
                     "332" => Some(format!("Topic for {} is \"{}\x1B[0m\"", channel, irc_to_ansi(params.get(2).unwrap_or(&"")))),
                     "333" => { self.topic_queries.remove(&id); topic_set_by(params.get(2).unwrap_or(&""), params.get(3).unwrap_or(&"")) }
                     "331" => { self.topic_queries.remove(&id); Some(format!("No topic set for {}", channel)) }
@@ -805,147 +929,173 @@ impl State {
                 };
                 if let Some(text) = text {
                     self.sequence += 1;
-                    self.emit(BackendEvent::LineAdded {buffer_id:id,line:Line::new(format!("topic-{}",self.sequence),Utc::now(),"--".into(),text,true,false)});
+                    self.emit(BackendEvent::LineAdded { buffer_id: id, line: Line::new(format!("topic-{}", self.sequence), Utc::now(), "--".into(), text, true, false) });
                 }
             }
-            "irc:event:channels-sync"=> {
-                if let Some(channels)=v["channels"].as_array() {
-                    let mut current=HashSet::new();
+            // When a network has just connected: its channels, topics and members.
+            "channels-sync" => {
+                if let Some(channels) = v["channels"].as_array() {
+                    // Read markers first, so unread counts are right when history comes.
+                    self.get(&["networks", &server, "read-state"], vec![], false, Request::ReadState { server: server.clone() });
+                    let mut current = HashSet::new();
                     for channel in channels.iter().filter_map(Value::as_str) {
-                        let id=self.open(&server,channel); current.insert(id.clone());
-                        let lower=channel.to_lowercase();
-                        if let Some(users)=v["users"][&lower].as_array() { self.users(&id,users); }
-                        if let Some(topic)=v["topics"][&lower]["topic"].as_str() { self.emit(BackendEvent::TopicChanged {buffer_id:id.clone(),topic:irc_to_ansi(topic)}); }
-                        // The sync has no modes; they come back as channel-info.
-                        self.request_modes(&id);
-                        self.history(&id,100,None);
+                        let id = self.open(&server, channel); current.insert(id.clone());
+                        let lower = channel.to_lowercase();
+                        match v["users"][&lower].as_array().or_else(|| v["users"][channel].as_array()) {
+                            Some(users) => self.users(&id, users),
+                            None => self.members(&id, false),
+                        }
+                        if let Some(topic) = v["topics"][&lower]["topic"].as_str() { self.emit(BackendEvent::TopicChanged { buffer_id: id.clone(), topic: irc_to_ansi(topic) }); }
+                        self.history(&id, 100, false, false);
                     }
-                    let stale:Vec<_>=self.buffers.iter().filter(|(id,(s,t))| s==&server && t.starts_with(['#','&','!','+']) && !current.contains(*id)).map(|(id,_)|id.clone()).collect();
+                    let stale: Vec<_> = self.buffers.iter().filter(|(id, (s, t))| s == &server && is_channel(t) && !current.contains(*id)).map(|(id, _)| id.clone()).collect();
                     for id in stale { self.close(&id); }
+                    // The modes, which the sync may not carry.
+                    self.refresh_channels(&server);
                 }
             }
-            "irc:event:message" | "irc:event:notice"=> {
-                let notice=name.ends_with(":notice");
-                let target=string(&v,if notice {"target"} else {"channel"});
-                let who=string(&v,"nick");
-                let own=self.nicks.get(&server).cloned().unwrap_or_default();
+            "message" | "notice" => {
+                let notice = name == "notice";
+                let target = string(&v, if notice { "target" } else { "channel" });
+                let who = string(&v, "nick");
+                let own = self.nicks.get(&server).cloned().unwrap_or_default();
                 // CTCP replies and requests go to the server buffer, as on IRC; requests
                 // aren't answered from here. Ours, echoed back, were shown when sent.
                 if let Some((kind, args)) = ctcp(string(&v, "message")) {
-                    if casefold(who) != casefold(&own) {
+                    if casefold(who) != casefold(&own) && v["self"].as_bool() != Some(true) {
                         let text = if notice { ctcp_reply_text(who, &kind, args, Utc::now()) } else { format!("CTCP requested by {who}: {kind}") };
                         self.status_line(&server, text);
                     }
                     return;
                 }
                 // Sent to us by someone else: a private message, which notifies.
-                let private=!own.is_empty() && casefold(target)==casefold(&own) && casefold(who)!=casefold(&own);
-                let target=if !own.is_empty() && casefold(target)==casefold(&own) {who} else {target};
-                let target=if target.is_empty() {"@status"} else {target};
-                let id=self.open(&server,target);
-                let mut line=self.line(&id,&v,false).notifying(private);
+                let private = !own.is_empty() && casefold(target) == casefold(&own) && casefold(who) != casefold(&own);
+                let target = if !own.is_empty() && casefold(target) == casefold(&own) { who } else { target };
+                let target = if target.is_empty() { "@status" } else { target };
+                let id = self.open(&server, target);
+                let mut line = self.line(&id, &v, false).notifying(private);
+                // Our own line back from Injected. Sends can wait out a rate limit, so it
+                // may come long after it was shown, and it's matched by its text alone.
+                if v["self"].as_bool() == Some(true) {
+                    if let Some(i) = self.local_echoes.iter().position(|(b, n, t, _)| b == &id && n == &line.prefix && t == &line.message) {
+                        self.local_echoes.remove(i);
+                        return;
+                    }
+                }
                 if notice { line = Line::new(line.id, line.timestamp, format!("-{}-", line.prefix), line.message, line.displayed, line.highlight).notifying(line.notify); }
-                if self.remember(&id,&line) { self.emit(BackendEvent::LineAdded {buffer_id:id,line}); }
+                if self.remember(&id, &line) { self.emit(BackendEvent::LineAdded { buffer_id: id, line }); }
             }
             // Injected sends CTCP as its own event, its kind in `type` and repeated at the
             // start of `message`: a reply to our /ctcp (`isReply`), or someone's request.
-            "irc:event:ctcp"=> {
-                let who=string(&v,"nick");
-                let own=self.nicks.get(&server).cloned().unwrap_or_default();
-                let kind=string(&v,"type").to_ascii_uppercase();
-                if kind.is_empty() || kind=="ACTION" || casefold(who)==casefold(&own) { return; }
-                let message=string(&v,"message");
-                let args=message.get(..kind.len()).filter(|k| k.eq_ignore_ascii_case(&kind)).map_or(message,|_| &message[kind.len()..]).trim();
-                let text=if v["isReply"].as_bool().unwrap_or(false) {
-                    ctcp_reply_text(who,&kind,args,Utc::now())
+            "ctcp" => {
+                let who = string(&v, "nick");
+                let own = self.nicks.get(&server).cloned().unwrap_or_default();
+                let kind = string(&v, "type").to_ascii_uppercase();
+                if kind.is_empty() || kind == "ACTION" || casefold(who) == casefold(&own) { return; }
+                let message = string(&v, "message");
+                let args = message.get(..kind.len()).filter(|k| k.eq_ignore_ascii_case(&kind)).map_or(message, |_| &message[kind.len()..]).trim();
+                let text = if v["isReply"].as_bool().unwrap_or(false) {
+                    ctcp_reply_text(who, &kind, args, Utc::now())
                 } else {
                     format!("CTCP requested by {who}: {kind}")
                 };
-                self.status_line(&server,text);
+                self.status_line(&server, text);
             }
-            "irc:event:user-list"=> {
-                let channel=string(&v,"channel");
+            "user-list" => {
+                let channel = string(&v, "channel");
                 if !channel.is_empty() {
-                    let id=self.open(&server,channel);
-                    if let Some(users)=v["users"].as_array() { self.users(&id,users); }
+                    let id = self.open(&server, channel);
+                    if let Some(users) = v["users"].as_array() { self.users(&id, users); }
                 }
             }
-            "irc:event:channel-info" | "irc:event:topic"=> {
-                let channel=string(&v,"channel");
+            "channel-info" | "topic" => {
+                let channel = string(&v, "channel");
                 if !channel.is_empty() {
-                    let id=self.open(&server,channel);
-                    if let Some(topic)=v["topic"].as_str() { self.emit(BackendEvent::TopicChanged {buffer_id:id.clone(),topic:irc_to_ansi(topic)}); }
-                    if let Some(modes)=channel_info_modes(&v) { self.emit(BackendEvent::ModesChanged {buffer_id:id,modes}); }
+                    let id = self.open(&server, channel);
+                    if let Some(topic) = v["topic"].as_str() { self.emit(BackendEvent::TopicChanged { buffer_id: id.clone(), topic: irc_to_ansi(topic) }); }
+                    if name == "channel-info" {
+                        if let Some(modes) = channel_info_modes(&v) { self.emit(BackendEvent::ModesChanged { buffer_id: id, modes }); }
+                    }
                 }
             }
-            "irc:event:join"=> {
-                let channel=string(&v,"channel");
+            "join" => {
+                let channel = string(&v, "channel");
                 if channel.is_empty() { return; }
-                let id=self.open(&server,channel);
-                let new=nick(&v);
-                let members=self.members.entry(id.clone()).or_default();
-                if !members.iter().any(|n| casefold(&n.name)==casefold(&new.name)) {members.push(new.clone());}
-                self.emit(BackendEvent::NickAdded {buffer_id:id.clone(),nick:new});
-                let own=self.nicks.get(&server).cloned().unwrap_or_default();
-                if !own.is_empty() && casefold(string(&v,"nick"))==casefold(&own) { self.history(&id,100,None); self.names(&id); }
-                else { self.presence(&id,"join",&v); }
+                let id = self.open(&server, channel);
+                let new = nick(&v);
+                let members = self.members.entry(id.clone()).or_default();
+                if !members.iter().any(|n| casefold(&n.name) == casefold(&new.name)) { members.push(new.clone()); }
+                self.emit(BackendEvent::NickAdded { buffer_id: id.clone(), nick: new });
+                let own = self.nicks.get(&server).cloned().unwrap_or_default();
+                if !own.is_empty() && casefold(string(&v, "nick")) == casefold(&own) {
+                    self.history(&id, 100, false, true);
+                    self.members(&id, true);
+                } else {
+                    self.presence(&id, "join", &v);
+                }
             }
-            "irc:event:part" | "irc:event:kick"=> {
-                let kind=if name.ends_with(":kick") {"kick"} else {"part"};
-                let who=string(&v,if kind=="kick" {"kicked"} else {"nick"});
-                let id=buffer_id(&server,string(&v,"channel"));
-                if self.nicks.get(&server).map(|n|casefold(n)==casefold(who)).unwrap_or(false) {self.close(&id);}
-                else { self.presence(&id,kind,&v); self.remove_nick(&id,who); }
+            "part" | "kick" => {
+                let who = string(&v, if name == "kick" { "kicked" } else { "nick" });
+                let id = buffer_id(&server, string(&v, "channel"));
+                if self.nicks.get(&server).map(|n| casefold(n) == casefold(who)).unwrap_or(false) { self.close(&id); }
+                else { self.presence(&id, name, &v); self.remove_nick(&id, who); }
             }
-            "irc:event:quit"=> {
-                let who=string(&v,"nick");
-                let ids:Vec<_>=self.buffers.iter().filter(|(_, (s,_))| s==&server).map(|(id,_)|id.clone()).collect();
+            "quit" => {
+                let who = string(&v, "nick");
+                let ids: Vec<_> = self.buffers.iter().filter(|(_, (s, _))| s == &server).map(|(id, _)| id.clone()).collect();
                 for id in ids {
                     // In the channels they were in, as the IRC backend does.
-                    if self.is_member(&id,who) { self.presence(&id,"quit",&v); }
-                    self.remove_nick(&id,who);
+                    if self.is_member(&id, who) { self.presence(&id, "quit", &v); }
+                    self.remove_nick(&id, who);
                 }
             }
-            "irc:event:nick"=> {
-                let old=string(&v,"oldNick"); let new=string(&v,"newNick");
-                if self.nicks.get(&server).map(|n|casefold(n)==casefold(old)).unwrap_or(false) {self.nicks.insert(server.clone(),new.into()); self.report_nick(&server);}
-                let ids:Vec<_>=self.buffers.iter().filter(|(_, (s,_))| s==&server).map(|(id,_)|id.clone()).collect();
+            "nick" => {
+                let old = string(&v, "oldNick"); let new = string(&v, "newNick");
+                if self.nicks.get(&server).map(|n| casefold(n) == casefold(old)).unwrap_or(false) { self.nicks.insert(server.clone(), new.into()); self.report_nick(&server); }
+                let ids: Vec<_> = self.buffers.iter().filter(|(_, (s, _))| s == &server).map(|(id, _)| id.clone()).collect();
                 for id in ids {
-                    let mut renamed=false;
-                    if let Some(users)=self.members.get_mut(&id) {
-                        if let Some(user)=users.iter_mut().find(|n|casefold(&n.name)==casefold(old)) {user.name=new.into(); let users=users.clone(); renamed=true; self.emit(BackendEvent::NicklistLoaded {buffer_id:id.clone(),nicks:users});}
+                    let mut renamed = false;
+                    if let Some(users) = self.members.get_mut(&id) {
+                        if let Some(user) = users.iter_mut().find(|n| casefold(&n.name) == casefold(old)) { user.name = new.into(); let users = users.clone(); renamed = true; self.emit(BackendEvent::NicklistLoaded { buffer_id: id.clone(), nicks: users }); }
                     }
-                    if renamed { self.presence(&id,"nick",&v); }
+                    if renamed { self.presence(&id, "nick", &v); }
                 }
             }
-            "irc:event:mode"=> {
+            "mode" => {
                 // Injected names the channel `target` (a nick for our user modes).
-                let channel=Some(string(&v,"channel")).filter(|c| !c.is_empty())
-                    .or_else(|| Some(string(&v,"target")).filter(|t| t.starts_with(['#','&','!','+'])))
+                let channel = Some(string(&v, "channel")).filter(|c| !c.is_empty())
+                    .or_else(|| Some(string(&v, "target")).filter(|t| is_channel(t)))
                     .unwrap_or_default();
-                if !channel.is_empty() { self.names(&buffer_id(&server,channel)); }
-                // Not a channel's: perhaps our user modes. Logged until we know its shape,
-                // to tell whether we're an oper.
-                else { self.emit(BackendEvent::ConnLog(format!("Injected mode event: {}",v))); }
+                if !channel.is_empty() {
+                    // Prefixes and channel modes are read again rather than worked out here.
+                    self.mode_changed.entry(buffer_id(&server, channel)).or_insert_with(tokio::time::Instant::now);
+                }
             }
-            "irc:event:whois" => {
-                let id = self.open(&server, "@status");
-                let mut fields = vec![format!("{} [{}@{}]",string(&v,"nick"),string(&v,"ident"),string(&v,"hostname"))];
+            "invite" => {
+                let (who, channel) = (string(&v, "nick"), string(&v, "channel"));
+                if !who.is_empty() && !channel.is_empty() {
+                    self.status_line(&server, format!("{who} invites you to {channel}. /join {channel} to accept."));
+                }
+            }
+            "whois" => {
+                let mut fields = vec![format!("{} [{}@{}]", string(&v, "nick"), string(&v, "ident"), string(&v, "hostname"))];
                 for key in ["realname", "server", "account", "away"] {
-                    if let Some(value) = v[key].as_str().filter(|v| !v.is_empty()) { fields.push(format!("{}: {}",key,value)); }
+                    if let Some(value) = v[key].as_str().filter(|v| !v.is_empty()) { fields.push(format!("{}: {}", key, value)); }
                 }
                 if let Some(channels) = v["channels"].as_array() {
-                    fields.push(format!("channels: {}",channels.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")));
+                    fields.push(format!("channels: {}", channels.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")));
                 }
-                self.sequence += 1;
-                self.emit(BackendEvent::LineAdded {buffer_id:id,line:Line::new(format!("whois-{}",self.sequence),Utc::now(),"--".into(),fields.join(" | "),true,false)});
+                self.status_line(&server, fields.join(" | "));
             }
-            "irc:event:error"=> self.emit(BackendEvent::Error("Injected reported an IRC network error. Check that network in the Injected client.".into())),
-            "irc:event:motd"=> {
-                let id=self.open(&server,"@status"); self.sequence+=1;
-                self.emit(BackendEvent::LineAdded {buffer_id:id,line:Line::new(format!("motd-{}",self.sequence),Utc::now(),"--".into(),string(&v,"motd").into(),true,false)});
+            "error" => {
+                let about = [string(&v, "channel"), string(&v, "nick")].into_iter().find(|s| !s.is_empty()).map(|s| format!(" about {s}")).unwrap_or_default();
+                self.emit(BackendEvent::Error(format!("Injected reported an IRC error{about}. The network's server buffer may say more.")));
             }
-            _=>{},
+            "motd" => {
+                let text = string(&v, "motd").to_owned();
+                self.status_line(&server, text);
+            }
+            _ => {}
         }
     }
     fn users(&mut self, id: &str, users: &[Value]) {
@@ -969,23 +1119,6 @@ impl State {
             nick_name: who.into(),
         });
     }
-    /// Ask the server for a channel's nick list (NAMES) and its modes (MODE), which
-    /// come back as user-list and channel-info events.
-    fn names(&mut self, id: &str) {
-        self.send_raw_to_channel(id, "NAMES");
-        self.request_modes(id);
-    }
-    fn request_modes(&mut self, id: &str) {
-        self.send_raw_to_channel(id, "MODE");
-    }
-    /// `<command> <channel>` for a channel buffer.
-    fn send_raw_to_channel(&mut self, id: &str, command: &str) {
-        if let Some((server, target)) = self.buffers.get(id).cloned() {
-            if target.starts_with(['#', '&', '!', '+']) {
-                self.request("irc:send-raw", json!({"serverId":server,"raw":format!("{} {}",command,target)}), Request::Action);
-            }
-        }
-    }
     fn close(&mut self, id: &str) {
         self.buffers.remove(id);
         self.history_loaded.remove(id);
@@ -994,14 +1127,11 @@ impl State {
         self.read_lines.remove(id);
         self.read_state.remove(id);
         self.history_inflight.remove(id);
-        self.pending_reads.remove(id);
+        self.cursors.remove(id);
+        self.mode_changed.remove(id);
         self.seen.retain(|(buffer, _)| buffer != id);
         self.seen_order.retain(|(buffer, _)| buffer != id);
         self.local_echoes.retain(|(buffer, _, _, _)| buffer != id);
-        self.pending.retain(|_, p| match &p.request {
-            Request::History { id: buffer } | Request::Echo { id: buffer, .. } => buffer != id,
-            _ => true,
-        });
         self.emit(BackendEvent::BufferClosed {
             buffer_id: id.into(),
         });
@@ -1012,6 +1142,8 @@ impl State {
 enum Failure {
     Stop,
     Auth,
+    /// The token works but lacks the read or send scope.
+    Scope,
     Other(&'static str),
 }
 
@@ -1029,41 +1161,26 @@ fn origin(config: &InjectedConfig) -> Result<url::Url, Failure> {
         .map_err(|_| Failure::Other("Invalid Injected port."))?;
     Ok(url)
 }
-async fn api(
-    client: &reqwest::Client,
-    base: &url::Url,
-    path: &str,
-    token: &str,
-) -> Result<Value, Failure> {
-    let url = base
-        .join(path)
-        .map_err(|_| Failure::Other("Invalid API URL."))?;
-    let response = client
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|_| Failure::Other("Could not reach the Injected API."))?;
-    if matches!(response.status().as_u16(), 401 | 403) {
-        return Err(Failure::Auth);
+
+/// A call made before the session starts, with its errors as a reason to stop.
+async fn fetch(client: &reqwest::Client, base: &url::Url, token: &str, path: &[&str]) -> Result<Value, Failure> {
+    let path: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+    match api::send(client, base, token, Method::Get, &path, &[], None).await.0 {
+        Ok(value) => Ok(value),
+        Err(ApiError::Status { status: 401, .. }) => Err(Failure::Auth),
+        Err(error) if error.code() == "insufficient_scope" => Err(Failure::Scope),
+        Err(error) if error.code() == "plan_limit" => Err(Failure::Other("Your Injected plan doesn't include API access.")),
+        Err(ApiError::Network) => Err(Failure::Other("Could not reach the Injected API.")),
+        Err(_) => Err(Failure::Other("The Injected API returned an unsuccessful response.")),
     }
-    if !response.status().is_success() {
-        return Err(Failure::Other(
-            "Injected API returned an unsuccessful response.",
-        ));
-    }
-    // History for a buffer is the largest answer; this is far above any of them.
-    let bytes = super::read_capped(response, 16 * 1024 * 1024)
-        .await
-        .map_err(|e| Failure::Other(match e {
-            super::BodyError::Read => "Could not read Injected API response.",
-            super::BodyError::TooLarge => "Injected API response was too large.",
-        }))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| Failure::Other("Injected API returned invalid JSON."))
 }
-/// Commands kept for after sign-in; more than this are dropped.
+
+/// Commands kept for until the stream is open; more than this are dropped.
 const WAITING_MAX: usize = 200;
+/// Injected sends a keep-alive every 25 seconds; this long without one, the stream
+/// is taken as gone.
+const STREAM_IDLE: Duration = Duration::from_secs(70);
+const LAG_EVERY: Duration = Duration::from_secs(60);
 
 async fn session(
     config: &InjectedConfig,
@@ -1072,95 +1189,131 @@ async fn session(
     rx: &mut mpsc::UnboundedReceiver<Command>,
     connected: &AtomicBool,
 ) -> Result<(), Failure> {
-    if config.token.trim().is_empty() {
+    let token: Arc<str> = config.token.trim().into();
+    if token.is_empty() {
         return Err(Failure::Auth);
     }
     let base = origin(config)?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| Failure::Other("Could not initialize Injected HTTP client."))?;
-    let servers = tokio::select! {
-        result=api(&client,&base,"/api/servers",&config.token)=>result?,
-        _=rx.recv()=>return Err(Failure::Stop),
+        .map_err(|_| Failure::Other("Could not initialize the Injected HTTP client."))?;
+    // The stream runs for hours, so it has no overall timeout; STREAM_IDLE stands in.
+    let stream_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Failure::Other("Could not initialize the Injected HTTP client."))?;
+
+    let networks = tokio::select! {
+        result = async {
+            let me = fetch(&client, &base, &token, &["me"]).await?;
+            let scopes: Vec<&str> = me["token"]["scopes"].as_array().map(|s| s.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            if !scopes.contains(&"read") || !scopes.contains(&"send") {
+                return Err(Failure::Scope);
+            }
+            fetch(&client, &base, &token, &["networks"]).await
+        } => result?,
+        _ = rx.recv() => return Err(Failure::Stop),
     };
-    let servers = servers
+    let networks = networks["networks"]
         .as_array()
-        .ok_or(Failure::Other("Injected returned an invalid server list."))?
+        .ok_or(Failure::Other("Injected returned an invalid network list."))?
         .clone();
-    let mut url = base.clone();
-    url.set_scheme(if config.use_ssl { "wss" } else { "ws" })
-        .unwrap();
-    url.set_path("/socket.io/");
-    url.set_query(Some("EIO=4&transport=websocket"));
-    let (mut socket, _) = tokio::select! {
-        result=tokio::time::timeout(Duration::from_secs(20),tokio_tungstenite::connect_async(url.as_str()))=>result.map_err(|_|Failure::Other("Injected WebSocket handshake timed out."))?.map_err(|_|Failure::Other("Could not open Injected WebSocket connection."))?,
-        _=rx.recv()=>return Err(Failure::Stop),
+
+    let url = api::endpoint(&base, &["events".into()], &[("events", api::EVENTS.into())]);
+    let open = stream_client.get(url).bearer_auth(&*token).header(reqwest::header::ACCEPT, "text/event-stream").send();
+    let mut stream = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(20), open) => result
+            .map_err(|_| Failure::Other("Injected's event stream didn't start."))?
+            .map_err(|_| Failure::Other("Could not open Injected's event stream."))?,
+        _ = rx.recv() => return Err(Failure::Stop),
     };
-    let mut state = State::new(tx, ctx, servers);
-    let mut heartbeat = Duration::from_secs(45);
-    let mut last_packet = tokio::time::Instant::now();
-    let mut timer = tokio::time::interval(Duration::from_secs(1));
-    let mut authenticated = false;
-    // What the UI asked for before sign-in was done; run once it is.
+    let status = stream.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = tokio::time::timeout(Duration::from_secs(5), super::read_capped(stream, 64 * 1024)).await.ok().and_then(Result::ok).unwrap_or_default();
+        let code = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["code"].as_str().map(str::to_owned)).unwrap_or_default();
+        return Err(match (status, code.as_str()) {
+            (401, _) => Failure::Auth,
+            (_, "insufficient_scope") => Failure::Scope,
+            (_, "plan_limit") => Failure::Other("Your Injected plan doesn't include API access."),
+            (429, _) => Failure::Other("Injected allows five open event streams per API token. Close another client that uses this token, or give it a token of its own."),
+            _ => Failure::Other("Injected refused to open its event stream."),
+        });
+    }
+
+    let (results_tx, mut results) = mpsc::unbounded_channel();
+    let reads = api::Lane::spawn(client.clone(), base.clone(), token.clone(), results_tx.clone());
+    let irc = api::Lane::spawn(client, base, token, results_tx);
+    let mut state = State::new(tx, ctx, networks);
+    let mut parser = api::SseParser::default();
+    let mut ready = false;
+    // What the UI asked for before the stream was open; run once it is.
     let mut waiting: Vec<Command> = Vec::new();
-    let mut engine_open = false;
     let started = tokio::time::Instant::now();
-    // Lag to Injected's server: a WebSocket ping every 30 s, timed to its pong.
-    let mut lag_ping: Option<std::time::Instant> = None;
-    let mut next_lag_check = started + Duration::from_secs(2);
+    let mut last_data = started;
+    let mut next_ping = started + Duration::from_secs(10);
+    let mut timer = tokio::time::interval(Duration::from_secs(1));
     loop {
-        while let Some(packet) = state.out.pop_front() {
-            tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Text(packet)))
-                .await
-                .map_err(|_| Failure::Other("Injected WebSocket write timed out."))?
-                .map_err(|_| Failure::Other("Injected WebSocket write failed."))?;
+        while let Some(call) = state.out.pop_front() {
+            match call.lane {
+                LaneKind::Read => reads.push(call),
+                LaneKind::Irc => irc.push(call),
+            }
         }
         tokio::select! {
-            command=rx.recv()=>match command {
-                None | Some(Command::Disconnect)=> { let _=tokio::time::timeout(Duration::from_secs(2),socket.close(None)).await; return Err(Failure::Stop); }
-                Some(command) if authenticated=>state.command(command),
-                // A typing state would be stale by then.
-                Some(Command::Typing(..))=>{},
-                Some(command)=>if waiting.len()<WAITING_MAX {waiting.push(command)},
+            command = rx.recv() => match command {
+                None | Some(Command::Disconnect) => return Err(Failure::Stop),
+                Some(command) if ready => state.command(command),
+                Some(command) => if waiting.len() < WAITING_MAX { waiting.push(command) },
             },
-            _=timer.tick()=> {
-                if !authenticated && started.elapsed()>Duration::from_secs(20) {return Err(Failure::Other("Injected authentication timed out."));}
-                if last_packet.elapsed()>heartbeat {return Err(Failure::Other("Injected heartbeat timed out."));}
-                state.timeout_requests();
-                if authenticated && lag_ping.is_none() && tokio::time::Instant::now() >= next_lag_check {
-                    next_lag_check = tokio::time::Instant::now() + Duration::from_secs(30);
-                    socket.send(Message::Ping(Vec::new())).await.map_err(|_|Failure::Other("Injected WebSocket heartbeat failed."))?;
-                    let now = std::time::Instant::now();
-                    lag_ping = Some(now);
-                    state.emit(BackendEvent::Lag { buffer_id: None, lag: crate::relay::backend::Lag::Waiting(now) });
+            chunk = stream.chunk() => match chunk {
+                Ok(Some(bytes)) => {
+                    last_data = tokio::time::Instant::now();
+                    let events = parser.feed(&bytes).map_err(|_| Failure::Other("Injected sent an event too large to read."))?;
+                    for (name, data) in events {
+                        if name == "ready" {
+                            if !ready {
+                                ready = true;
+                                connected.store(true, Ordering::Relaxed);
+                                state.ready();
+                                for command in waiting.drain(..) {
+                                    state.command(command);
+                                }
+                            }
+                        } else if ready {
+                            // Unknown fields and events may appear at any time; a payload
+                            // that isn't JSON is skipped the same way.
+                            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                                state.event(&name, value);
+                            }
+                        }
+                    }
                 }
+                Ok(None) => return Err(Failure::Other("Injected closed the event stream.")),
+                Err(_) => return Err(Failure::Other("Injected's event stream failed.")),
+            },
+            Some((request, result)) = results.recv() => {
+                // A token revoked meanwhile; trying again won't help.
+                if matches!(result, Err(ApiError::Status { status: 401, .. })) {
+                    return Err(Failure::Auth);
+                }
+                state.reply(request, result);
             }
-            message=socket.next()=> {
-                match message {
-                    Some(Ok(Message::Text(text)))=> {
-                        last_packet=tokio::time::Instant::now();
-                        match protocol::decode(&text).map_err(|_|Failure::Other("Injected sent an invalid protocol packet."))? {
-                            Packet::Open {heartbeat_ms} if !engine_open=> {engine_open=true;heartbeat=Duration::from_millis(heartbeat_ms);state.out.push_back(protocol::authenticate(config.token.trim()));}
-                            Packet::Ping(data)=>state.out.push_back(format!("3{}",data)),
-                            Packet::Connected if engine_open && !authenticated=> {authenticated=true;connected.store(true,Ordering::Relaxed);state.ready();for command in waiting.drain(..) {state.command(command);}}
-                            Packet::Event(name,value) if authenticated=>state.event(&name,value),
-                            Packet::Ack(id,value) if authenticated=>state.ack(id,value),
-                            Packet::Rejected=>return Err(Failure::Auth),
-                            Packet::Closed=>return Err(Failure::Other("Injected closed the session.")),
-                            _=>{},
-                        }
-                    }
-                    Some(Ok(Message::Ping(bytes)))=> {socket.send(Message::Pong(bytes)).await.map_err(|_|Failure::Other("Injected WebSocket heartbeat failed."))?;}
-                    Some(Ok(Message::Pong(_)))=> {
-                        if let Some(sent) = lag_ping.take() {
-                            state.emit(BackendEvent::Lag { buffer_id: None, lag: crate::relay::backend::Lag::Measured(sent.elapsed()) });
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None=>return Err(Failure::Other("Injected connection closed.")),
-                    Some(Err(_))=>return Err(Failure::Other("Injected WebSocket connection failed.")),
-                    _=>{},
+            _ = timer.tick() => {
+                let now = tokio::time::Instant::now();
+                if !ready && now - started > Duration::from_secs(20) {
+                    return Err(Failure::Other("Injected's event stream didn't start."));
+                }
+                if now - last_data > STREAM_IDLE {
+                    return Err(Failure::Other("Injected's event stream went quiet."));
+                }
+                state.tick(now);
+                if ready && now >= next_ping {
+                    next_ping = now + LAG_EVERY;
+                    state.ping();
                 }
             }
         }
@@ -1186,7 +1339,11 @@ pub(super) fn spawn(
             match result {
                 Err(Failure::Stop) => break,
                 Err(Failure::Auth) => {
-                    emit(&tx,&ctx,BackendEvent::AuthError("Injected session token was rejected or is missing. Sign in to Injected and replace the token in this connection profile.".into()));
+                    emit(&tx, &ctx, BackendEvent::AuthError("Injected rejected the API token, or there is none. Create one on injected-irc.com under Account settings → API tokens, with the read and send scopes, and put it in this connection.".into()));
+                    break;
+                }
+                Err(Failure::Scope) => {
+                    emit(&tx, &ctx, BackendEvent::AuthError("This Injected API token lacks the read or send scope. Create a token with both (and manage, for /connect and /disconnect) under Account settings → API tokens.".into()));
                     break;
                 }
                 Err(Failure::Other(message)) => {
@@ -1234,6 +1391,34 @@ mod tests {
         }
         out
     }
+    /// The last call queued, as `METHOD /path?query body`, to check with contains.
+    fn last(s: &State) -> String {
+        describe(s.out.back().unwrap())
+    }
+    fn describe(c: &Call<Request>) -> String {
+        let query: Vec<String> = c.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        format!("{:?} /{}?{} {}", c.method, c.path.join("/"), query.join("&"), c.body.clone().unwrap_or(Value::Null))
+    }
+    /// Answer the newest queued call whose path ends in `segment`.
+    fn answer(s: &mut State, segment: &str, result: Result<Value, ApiError>) {
+        let i = s.out.iter().rposition(|c| c.path.last().map(String::as_str) == Some(segment)).expect("no such call");
+        let call = s.out.remove(i).unwrap();
+        s.reply(call.tag, result);
+    }
+
+    #[test]
+    fn long_text_is_cut_at_spaces_and_never_inside_a_character() {
+        assert_eq!(pieces("short", 400), ["short"]);
+        let words = "word ".repeat(100);
+        let cut = pieces(&words, 400);
+        assert!(cut.iter().all(|p| p.len() <= 400 && (p.ends_with(' ') || p.ends_with('d'))));
+        assert_eq!(cut.concat(), words);
+        let wide = "é".repeat(300);
+        let cut = pieces(&wide, 400);
+        assert!(cut.iter().all(|p| p.len() <= 400));
+        assert_eq!(cut.concat(), wide);
+    }
+
     #[test]
     fn messages_history_and_nicklist_use_the_active_theme_palette() {
         use crate::ui::{
@@ -1257,17 +1442,9 @@ mod tests {
             panic!("Nick should use a theme palette slot");
         };
         let mut first = AppTheme::default();
-        first.ansi[slot as usize] = ThemeColor {
-            r: 0.1,
-            g: 0.2,
-            b: 0.3,
-        };
+        first.ansi[slot as usize] = ThemeColor { r: 0.1, g: 0.2, b: 0.3 };
         let mut second = first.clone();
-        second.ansi[slot as usize] = ThemeColor {
-            r: 0.9,
-            g: 0.8,
-            b: 0.7,
-        };
+        second.ansi[slot as usize] = ThemeColor { r: 0.9, g: 0.8, b: 0.7 };
         assert_ne!(
             style.to_format(egui::FontId::default(), &first).color,
             style.to_format(egui::FontId::default(), &second).color
@@ -1275,80 +1452,84 @@ mod tests {
         let member = nick(&json!({"nick":"bob","prefix":"@"}));
         let member_style = ANSIParser::parse(&format!("{}bob", member.color_ansi))[0].style;
         assert_eq!(member_style.fg, style.fg);
-        let history = s.line(
-            &id,
-            &json!({"nick":"bob","text":"hi","timestamp":1700000000000i64}),
-            true,
-        );
+        let history = s.line(&id, &json!({"nick":"bob","text":"hi","timestamp":1700000000000i64}), true);
         assert_eq!(history.parsed_prefix[0].style.fg, style.fg);
     }
 
     #[test]
-    fn restores_channels_topics_members_and_deduplicates_history() {
-        let (mut s, mut rx) = state();
+    fn a_connected_network_loads_its_channels_read_state_members_and_history() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = State::new(tx, egui::Context::default(), vec![
+            json!({"id":"net","name":"Libera","nickname":"alice","state":{"status":"connected","nickname":"alice_","isOper":true}}),
+            json!({"id":"off","name":"Off","nickname":"alice","state":{"status":"disconnected"}}),
+        ]);
         s.ready();
-        drain(&mut rx);
-        s.event("irc:event:channels-sync",json!({"serverId":"net","channels":["#Rust"],"topics":{"#rust":{"topic":"Welcome"}},"users":{"#rust":[{"nick":"bob","prefix":"@"}]}}));
+        // Read state first, so unread counts are right when history comes.
+        let calls: Vec<String> = s.out.iter().map(describe).collect();
+        assert_eq!(calls, ["Get /networks/net/read-state? null", "Get /networks/net/channels? null"]);
         let events = drain(&mut rx);
-        assert!(events.iter().any(
-            |e| matches!(e,BackendEvent::BufferOpened(b) if b.name=="#Rust" && b.server=="Libera")
-        ));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e,BackendEvent::TopicChanged{topic,..} if topic=="Welcome")));
-        assert!(events.iter().any(|e|matches!(e,BackendEvent::NicklistLoaded{nicks,..} if nicks[0].name=="bob" && nicks[0].prefix=="@")));
-        let id = buffer_id("net", "#rust");
-        let ack = s.next_ack;
-        let payload = json!({"messages":[{"id":"m1","nick":"bob","text":"hi alice","timestamp":1700000000000i64}]});
-        s.ack(ack, payload.clone());
+        assert!(events.iter().any(|e| matches!(e, BackendEvent::ServerStatus { status, .. } if status.nick == "alice_" && status.oper)));
+        assert!(events.iter().any(|e| matches!(e, BackendEvent::LineAdded { line, .. } if line.message.contains("disconnected") && line.message.contains("/connect"))));
+        answer(&mut s, "read-state", Ok(json!({"readState":[{"target":"#Rust","lastReadTimestamp":1700000000000i64}]})));
+        answer(&mut s, "channels", Ok(json!({"channels":[{"name":"#Rust","topic":"Welcome","modes":"+nt","memberCount":2}]})));
         let events = drain(&mut rx);
-        assert!(events.iter().any(|e|matches!(e,BackendEvent::LinesLoaded{lines,..} if lines.len()==1 && lines[0].highlight)));
-        s.history(&id, 100, None);
-        s.ack(s.next_ack, payload);
-        assert!(drain(&mut rx)
-            .iter()
-            .any(|e| matches!(e,BackendEvent::LinesLoaded{lines,..} if lines.is_empty())));
-        s.event("irc:event:message",json!({"serverId":"net","id":"m1","channel":"#RUST","nick":"bob","message":"hi alice","timestamp":1700000000000i64}));
-        assert!(!drain(&mut rx)
-            .iter()
-            .any(|e| matches!(e, BackendEvent::LineAdded { .. })));
+        assert!(events.iter().any(|e| matches!(e, BackendEvent::BufferOpened(b) if b.name == "#Rust" && b.server == "Libera" && b.last_markread_ts.is_some())));
+        assert!(events.iter().any(|e| matches!(e, BackendEvent::TopicChanged { topic, .. } if topic == "Welcome")));
+        assert!(events.iter().any(|e| matches!(e, BackendEvent::ModesChanged { modes, .. } if modes == "+nt")));
+        let calls: Vec<String> = s.out.iter().map(describe).collect();
+        assert_eq!(calls, ["Get /networks/net/messages?target=#Rust&limit=100 null", "Get /networks/net/members?channel=#Rust null"]);
+        assert!(s.out.iter().all(|c| !c.urgent), "background loading doesn't jump the queue");
+        answer(&mut s, "members", Ok(json!({"channel":"#Rust","members":[{"nick":"bob","prefix":"@","modes":["o"]}]})));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::NicklistLoaded { nicks, .. } if nicks[0].name == "bob" && nicks[0].prefix == "@")));
     }
+
+    #[test]
+    fn history_is_deduplicated_and_older_pages_follow_the_cursor() {
+        let (mut s, mut rx) = state();
+        let id = s.open("net", "#rust");
+        s.command(Command::History(id.clone(), 100, false));
+        assert!(s.out.back().unwrap().urgent);
+        let payload = json!({"messages":[{"id":1,"nick":"bob","text":"hi alice","type":"privmsg","timestamp":1700000000000i64}],"nextBefore":"c1"});
+        answer(&mut s, "messages", Ok(payload.clone()));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::LinesLoaded { lines, .. } if lines.len() == 1 && lines[0].highlight)));
+        // Loading older lines and the latest at once asks once, with the cursor.
+        s.command(Command::History(id.clone(), 100, true));
+        s.command(Command::History(id.clone(), 100, false));
+        assert_eq!(s.out.len(), 1);
+        assert!(last(&s).contains("before=c1"), "{}", last(&s));
+        answer(&mut s, "messages", Ok(json!({"messages":payload["messages"],"nextBefore":null})));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::LinesLoaded { lines, .. } if lines.is_empty())));
+        // The start of history: nothing more is asked for.
+        s.command(Command::History(id.clone(), 100, true));
+        assert!(s.out.is_empty());
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::LinesLoaded { lines, .. } if lines.is_empty())));
+        // The same message live isn't added again.
+        s.event("message", json!({"serverId":"net","channel":"#RUST","nick":"bob","message":"hi alice","timestamp":1700000000000i64}));
+        assert!(!drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::LineAdded { .. })));
+    }
+
     #[test]
     fn dms_are_routed_by_our_nick_and_membership_updates() {
         let (mut s, mut rx) = state();
-        s.event(
-            "irc:event:connection-state",
-            json!({"serverId":"net","status":"connected","nickname":"alice_"}),
-        );
-        s.event("irc:event:message",json!({"serverId":"net","channel":"ALICE_","nick":"bob","message":"private","timestamp":1700000000000i64}));
-        assert!(drain(&mut rx).iter().any(
-            |e| matches!(e,BackendEvent::BufferOpened(b) if b.kind=="private" && b.name=="bob")
-        ));
-        s.event(
-            "irc:event:user-list",
-            json!({"serverId":"net","channel":"#rust","users":[{"nick":"bob"},{"nick":"alice_"}]}),
-        );
-        s.event(
-            "irc:event:nick",
-            json!({"serverId":"net","oldNick":"bob","newNick":"bob_"}),
-        );
+        s.event("connection-state", json!({"serverId":"net","status":"connected","nickname":"alice_"}));
+        s.event("message", json!({"serverId":"net","channel":"ALICE_","nick":"bob","message":"private","timestamp":1700000000000i64}));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::BufferOpened(b) if b.kind == "private" && b.name == "bob")));
+        s.event("user-list", json!({"serverId":"net","channel":"#rust","users":[{"nick":"bob"},{"nick":"alice_"}]}));
+        s.event("nick", json!({"serverId":"net","oldNick":"bob","newNick":"bob_"}));
         assert_eq!(s.members[&buffer_id("net", "#rust")][0].name, "bob_");
-        s.event("irc:event:quit", json!({"serverId":"net","nick":"bob_"}));
+        s.event("quit", json!({"serverId":"net","nick":"bob_"}));
         assert_eq!(s.members[&buffer_id("net", "#rust")].len(), 1);
-        s.event(
-            "irc:event:kick",
-            json!({"serverId":"net","channel":"#rust","kicked":"alice_"}),
-        );
+        s.event("kick", json!({"serverId":"net","channel":"#rust","kicked":"alice_"}));
         assert!(!s.buffers.contains_key(&buffer_id("net", "#rust")));
     }
+
     #[test]
     fn joins_parts_quits_are_filtered_lines_live_and_from_history() {
         let (mut s, mut rx) = state();
-        s.event("irc:event:connection-state", json!({"serverId":"net","status":"connected","nickname":"alice"}));
-        s.event("irc:event:user-list", json!({"serverId":"net","channel":"#rust","users":[{"nick":"alice"},{"nick":"bob"}]}));
-        s.event("irc:event:user-list", json!({"serverId":"net","channel":"#go","users":[{"nick":"alice"}]}));
+        s.event("connection-state", json!({"serverId":"net","status":"connected","nickname":"alice"}));
+        s.event("user-list", json!({"serverId":"net","channel":"#rust","users":[{"nick":"alice"},{"nick":"bob"}]}));
+        s.event("user-list", json!({"serverId":"net","channel":"#go","users":[{"nick":"alice"}]}));
         drain(&mut rx);
-        // Live events, with the fields the official web client reads.
         let ts = 1700000000000i64;
         for (name, v) in [
             ("join", json!({"channel":"#rust","nick":"carol","ident":"c","hostname":"host","timestamp":ts})),
@@ -1360,7 +1541,7 @@ mod tests {
         ] {
             let mut v = v;
             v["serverId"] = json!("net");
-            s.event(&format!("irc:event:{name}"), v);
+            s.event(name, v);
         }
         let rust = buffer_id("net", "#rust");
         let lines: Vec<(String, String, String, bool)> = drain(&mut rx).into_iter().filter_map(|e| match e {
@@ -1368,8 +1549,6 @@ mod tests {
             _ => None,
         }).collect();
         let presence = |prefix: &str, text: &str| (rust.clone(), prefix.to_string(), text.to_string(), false);
-        // Presence lines (displayed = false), so "show filtered lines" hides them; the
-        // quit only in #rust, where dave was.
         assert_eq!(lines, vec![
             presence("-->", "carol (c@host) has joined #rust"),
             presence("<--", "carol has left #rust (bye)"),
@@ -1379,15 +1558,14 @@ mod tests {
             presence("<--", "dave has quit (Ping timeout)"),
         ]);
 
-        // History as Injected stores it: a type and a ready-made text. An event already
-        // seen live isn't repeated; the rest become the same lines, not messages.
-        s.history(&rust, 100, None);
-        s.ack(s.next_ack, json!({"messages":[
-            {"id":"h1","type":"part","nick":"carol","text":"carol has left #rust (bye)","timestamp":ts + 1},
-            {"id":"h2","type":"quit","nick":"erin","ident":"e","hostname":"h","text":"erin has quit (Quit: later)","timestamp":ts - 5},
-            {"id":"h3","type":"topic","nick":"alice","text":"alice changed the topic to: hi","timestamp":ts - 4},
-            {"id":"h4","type":"privmsg","nick":"bob","text":"hello","timestamp":ts - 3},
-        ]}));
+        // History as Injected stores it: a type and a ready-made text.
+        s.history(&rust, 100, false, true);
+        answer(&mut s, "messages", Ok(json!({"messages":[
+            {"id":1,"type":"part","nick":"carol","text":"carol has left #rust (bye)","timestamp":ts + 1},
+            {"id":2,"type":"quit","nick":"erin","ident":"e","hostname":"h","text":"erin has quit (Quit: later)","timestamp":ts - 5},
+            {"id":3,"type":"topic","nick":"alice","text":"alice changed the topic to: hi","timestamp":ts - 4},
+            {"id":4,"type":"privmsg","nick":"bob","text":"hello","timestamp":ts - 3},
+        ],"nextBefore":null})));
         let loaded: Vec<(String, String, bool)> = drain(&mut rx).into_iter().find_map(|e| match e {
             BackendEvent::LinesLoaded { lines, .. } => Some(lines.into_iter().map(|l| (l.plain_prefix, l.plain_message, l.displayed)).collect()),
             _ => None,
@@ -1398,51 +1576,59 @@ mod tests {
             ("bob".to_string(), "hello".to_string(), true),
         ]);
     }
+
     #[test]
-    fn switching_to_a_loaded_buffer_fetches_nothing_and_history_repeats_no_live_line() {
+    fn switching_to_a_loaded_buffer_fetches_nothing() {
         let (mut s, mut rx) = state();
-        s.event("irc:event:user-list", json!({"serverId":"net","channel":"#lrh","users":[{"nick":"alice"},{"nick":"bob"}]}));
+        s.event("user-list", json!({"serverId":"net","channel":"#lrh","users":[{"nick":"alice"},{"nick":"bob"}]}));
         let id = buffer_id("net", "#lrh");
-        s.history(&id, 100, None);
-        s.ack(s.next_ack, json!({"messages":[]}));
-        // A live message: Injected sends it without an ID.
-        s.event("irc:event:message", json!({"serverId":"net","channel":"#lrh","nick":"bob","message":"seen live","timestamp":1700000001000i64}));
+        s.history(&id, 100, false, true);
+        answer(&mut s, "messages", Ok(json!({"messages":[],"nextBefore":null})));
         drain(&mut rx);
-        // Switching to the buffer asks for history and nicks: both are there already.
-        let sent = s.out.len();
-        s.command(Command::History(id.clone(), 50, None));
+        s.command(Command::History(id.clone(), 50, false));
         s.command(Command::Nicks(id.clone()));
-        assert_eq!(s.out.len(), sent, "nothing goes to the server");
-        // The same message from history, with a numeric ID, isn't added again.
-        s.history_loaded.remove(&id);
-        s.command(Command::History(id.clone(), 50, None));
-        s.ack(s.next_ack, json!({"messages":[{"id":34117060,"nick":"bob","text":"seen live","timestamp":1700000001000i64}]}));
-        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::LinesLoaded { lines, .. } if lines.is_empty())));
-        // Older lines still load on request.
-        s.command(Command::History(id.clone(), 50, Some(1700000000000)));
-        assert!(s.out.back().unwrap().contains("\"before\":1700000000000"));
+        assert!(s.out.is_empty(), "nothing goes to the server");
     }
+
     #[test]
-    fn pagination_is_coalesced_and_read_sync_is_monotonic() {
+    fn mode_bursts_read_members_and_channels_once() {
+        let (mut s, _rx) = state();
+        s.open("net", "#rust");
+        for _ in 0..5 {
+            s.event("mode", json!({"serverId":"net","nick":"bob","target":"#rust","modes":"+o","params":["carol"]}));
+        }
+        assert!(s.out.is_empty(), "waits for the burst to settle");
+        s.tick(tokio::time::Instant::now());
+        assert!(s.out.is_empty());
+        s.tick(tokio::time::Instant::now() + MODE_SETTLE);
+        let calls: Vec<String> = s.out.iter().map(describe).collect();
+        assert_eq!(calls, ["Get /networks/net/members?channel=#rust null", "Get /networks/net/channels? null"]);
+        answer(&mut s, "members", Ok(json!({"members":[]})));
+        s.event("mode", json!({"serverId":"net","nick":"bob","target":"#rust","modes":"-o","params":["carol"]}));
+        s.tick(tokio::time::Instant::now() + MODE_SETTLE);
+        assert_eq!(s.out.len(), 2, "members again, and the channel list still waiting");
+    }
+
+    #[test]
+    fn read_markers_go_up_by_put_and_come_back_as_activity() {
         let (mut s, mut rx) = state();
         let id = s.open("net", "#rust");
-        s.history(&id, 100, Some(1700000000000));
-        let ack = s.next_ack;
-        s.history(&id, 500, None);
-        assert_eq!(s.next_ack, ack);
-        assert!(s.out.back().unwrap().contains("\"before\":1700000000000"));
-        s.ack(ack, json!({"messages":[]}));
-        s.merge_seen(&json!({"net:#rust":1700000000000i64,"other:#chan":1700000000500i64}));
-        s.merge_seen(&json!({"net:#rust":1}));
-        assert_eq!(s.lastseen["net:#rust"], json!(1700000000000i64));
-        s.sync_ready = true;
-        s.latest.insert(id.clone(), 1700000001000i64);
-        s.command(Command::Read(id));
-        let packet = s.out.back().unwrap();
-        assert!(packet.contains("other:#chan"));
-        assert!(packet.contains("1700000001000"));
-        drain(&mut rx);
+        s.event("message", json!({"serverId":"net","channel":"#rust","nick":"bob","message":"hi alice","timestamp":1700000001000i64}));
+        s.event("read-state", json!({"serverId":"net","target":"#RUST","lastReadTimestamp":1700000000000i64}));
+        let activity = drain(&mut rx).into_iter().find(|e| matches!(e, BackendEvent::ActivityChanged { .. })).unwrap();
+        assert!(matches!(activity, BackendEvent::ActivityChanged { activity: BufferActivity::Highlight, unread_count: 1, .. }));
+        // An older marker doesn't move it back, and the same one again says nothing.
+        s.event("read-state", json!({"serverId":"net","target":"#rust","lastReadTimestamp":1}));
+        assert!(!drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::ActivityChanged { .. })));
+        s.command(Command::Read(id.clone()));
+        assert_eq!(last(&s), r##"Put /networks/net/read-state? {"lastReadTimestamp":1700000001000,"target":"#rust"}"##);
+        // Read already: no second call.
+        s.command(Command::Read(id.clone()));
+        assert_eq!(s.out.len(), 1);
+        answer(&mut s, "read-state", Ok(json!({"ok":true,"target":"#rust","lastReadTimestamp":1700000001000i64})));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::ActivityChanged { activity: BufferActivity::None, unread_count: 0, .. })));
     }
+
     #[test]
     fn a_sent_message_shows_at_once_and_a_rejection_is_reported_without_server_text() {
         let (mut s, mut rx) = state();
@@ -1452,62 +1638,88 @@ mod tests {
             drain(rx).iter().filter(|e| matches!(e, BackendEvent::LineAdded { line, .. } if line.plain_prefix == "alice" && line.message == text)).count()
         };
         s.send(&id, "hello");
-        let ack = s.next_ack;
-        // Before any acknowledgement.
+        assert_eq!(last(&s), r##"Post /networks/net/messages? {"target":"#rust","text":"hello","type":"message"}"##);
+        assert_eq!(s.out.back().unwrap().lane, LaneKind::Irc);
         assert_eq!(shown(&mut rx, "hello"), 1);
-        s.ack(ack, json!({"error":"secret-token"}));
+        answer(&mut s, "messages", Err(ApiError::Status { status: 400, code: "invalid_request".into() }));
         let events = drain(&mut rx);
-        // The line stays, and the error says it was not delivered.
         assert!(!events.iter().any(|e| matches!(e, BackendEvent::LineAdded { .. })));
         assert!(events.iter().any(|e| matches!(e, BackendEvent::Error(m) if m.contains("not delivered"))));
-        assert!(!format!("{:?}", events).contains("secret-token"));
-        s.send(&id, "hello again");
-        assert_eq!(shown(&mut rx, "hello again"), 1);
+        s.send(&id, "offline");
+        answer(&mut s, "messages", Err(ApiError::Status { status: 409, code: "not_connected".into() }));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::Error(m) if m.contains("/connect"))));
         s.send(&id, "bad\r\nPRIVMSG #else :oops");
-        assert!(drain(&mut rx)
-            .iter()
-            .any(|e| matches!(e, BackendEvent::Error(_))));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::Error(_))));
+        // Long text goes as several messages, each shown.
+        s.out.clear();
+        s.send(&id, &"x".repeat(900));
+        assert_eq!(s.out.len(), 3);
+        assert_eq!(drain(&mut rx).iter().filter(|e| matches!(e, BackendEvent::LineAdded { .. })).count(), 3);
+        s.send(&id, "/me waves");
+        assert!(last(&s).contains(r#""type":"action""#));
     }
+
     #[test]
-    fn the_server_copy_of_a_shown_message_is_dropped_before_or_after_the_acknowledgement() {
+    fn the_server_copy_of_a_shown_message_is_dropped_before_or_after_the_answer() {
         let (mut s, mut rx) = state();
         let id = s.open("net", "#rust");
         drain(&mut rx);
         let lines = |rx: &mut mpsc::UnboundedReceiver<BackendEvent>| drain(rx).iter().filter(|e| matches!(e, BackendEvent::LineAdded { .. })).count();
         let ts = Utc::now().timestamp_millis();
-        // Echo first.
         s.send(&id, "one");
-        let ack = s.next_ack;
-        s.event("irc:event:message",json!({"serverId":"net","channel":"#rust","id":"e1","nick":"alice","message":"one","timestamp":ts}));
-        s.ack(ack, json!({"ok":true}));
+        s.event("message", json!({"serverId":"net","channel":"#rust","nick":"alice","message":"one","timestamp":ts,"self":true}));
+        answer(&mut s, "messages", Ok(json!({"ok":true,"timestamp":ts})));
         assert_eq!(lines(&mut rx), 1);
-        // Acknowledgement first.
         s.send(&id, "two");
-        s.ack(s.next_ack, json!({"ok":true}));
-        s.event("irc:event:message",json!({"serverId":"net","channel":"#rust","id":"e2","nick":"alice","message":"two","timestamp":ts}));
+        answer(&mut s, "messages", Ok(json!({"ok":true,"timestamp":ts})));
+        s.event("message", json!({"serverId":"net","channel":"#rust","nick":"alice","message":"two","timestamp":ts,"self":true}));
         assert_eq!(lines(&mut rx), 1);
-        // Two identical messages: both server copies are dropped, a third is new.
         s.send(&id, "same");
         std::thread::sleep(Duration::from_millis(3));
         s.send(&id, "same");
         for n in 0..3 {
-            s.event("irc:event:message",json!({"serverId":"net","channel":"#rust","id":format!("s{n}"),"nick":"alice","message":"same","timestamp":ts + n}));
+            s.event("message", json!({"serverId":"net","channel":"#rust","nick":"alice","message":"same","timestamp":ts + 1000 + n}));
         }
         assert_eq!(lines(&mut rx), 3);
     }
+
     #[test]
-    fn network_disconnect_is_explicit_and_buffer_ids_do_not_collide() {
+    fn our_own_line_held_back_by_a_rate_limit_shows_once() {
+        let (mut s, mut rx) = state();
+        let id = s.open("net", "#rust");
+        drain(&mut rx);
+        s.send(&id, "x");
+        let late = Utc::now().timestamp_millis() + 30_000;
+        s.event("message", json!({"serverId":"net","channel":"#rust","nick":"alice","message":"x","timestamp":late,"self":true}));
+        assert_eq!(drain(&mut rx).iter().filter(|e| matches!(e, BackendEvent::LineAdded { .. })).count(), 1);
+        // The same text sent from another client is shown.
+        s.event("message", json!({"serverId":"net","channel":"#rust","nick":"alice","message":"x","timestamp":late + 1,"self":true}));
+        assert_eq!(drain(&mut rx).iter().filter(|e| matches!(e, BackendEvent::LineAdded { .. })).count(), 1);
+    }
+
+    #[test]
+    fn commands_map_to_their_endpoints() {
         assert_ne!(buffer_id("a:b", "c"), buffer_id("a", "b:c"));
         let (mut s, _rx) = state();
-        let id = s.open("net", "@status");
-        s.send(&id, "/connect");
-        assert!(s.out.back().unwrap().contains("irc:connect"));
-        s.send(&id, "/disconnect");
-        assert!(s
-            .out
-            .back()
-            .unwrap()
-            .contains(r#"["irc:disconnect","net"]"#));
+        let status = s.open("net", "@status");
+        let rust = s.open("net", "#rust");
+        let sent = |s: &mut State, id: &str, text: &str| {
+            s.command(Command::Send(id.into(), text.into()));
+            last(s)
+        };
+        assert_eq!(sent(&mut s, &status, "/connect"), "Post /networks/net/connect? null");
+        assert_eq!(sent(&mut s, &status, "/reconnect"), "Post /networks/net/reconnect? null");
+        assert_eq!(sent(&mut s, &status, "/disconnect"), "Post /networks/net/disconnect? null");
+        assert_eq!(sent(&mut s, &status, "/join #go key"), r##"Post /networks/net/join? {"channel":"#go","key":"key"}"##);
+        assert_eq!(sent(&mut s, &rust, "/part bye"), r##"Post /networks/net/part? {"channel":"#rust","reason":"bye"}"##);
+        assert_eq!(sent(&mut s, &rust, "/nick al"), r#"Post /networks/net/nick? {"nick":"al"}"#);
+        assert_eq!(sent(&mut s, &rust, "/topic new one"), r##"Post /networks/net/topic? {"channel":"#rust","topic":"new one"}"##);
+        assert_eq!(sent(&mut s, &rust, "/away lunch"), r#"Post /networks/net/away? {"message":"lunch"}"#);
+        assert_eq!(sent(&mut s, &rust, "/whois bob"), r#"Post /networks/net/raw? {"line":"WHOIS bob"}"#);
+        assert_eq!(sent(&mut s, &rust, "/kick bob flooding"), r##"Post /networks/net/raw? {"line":"KICK #rust bob :flooding"}"##);
+        assert_eq!(sent(&mut s, &rust, "/op bob"), r##"Post /networks/net/raw? {"line":"MODE #rust +o bob"}"##);
+        assert_eq!(sent(&mut s, &rust, "/mode #rust +m"), r##"Post /networks/net/raw? {"line":"mode #rust +m"}"##);
+        assert_eq!(sent(&mut s, &rust, "/notice bob hi"), r#"Post /networks/net/raw? {"line":"notice bob hi"}"#);
         let config = InjectedConfig {
             host: "example.com".into(),
             port: 80,
@@ -1519,11 +1731,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_scope_is_named() {
+        let (mut s, mut rx) = state();
+        let status = s.open("net", "@status");
+        s.command(Command::Send(status, "/connect".into()));
+        answer(&mut s, "connect", Err(ApiError::Status { status: 403, code: "insufficient_scope".into() }));
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::Error(m) if m.contains("manage scope"))));
+    }
+
+    #[test]
     fn closing_then_rejoining_restores_history_and_echo_races_do_not_duplicate() {
         let (mut s, mut rx) = state();
         let id = s.open("net", "#rust");
-        let message =
-            json!({"id":"m1","nick":"bob","message":"hello","timestamp":1700000000000i64});
+        let message = json!({"nick":"bob","message":"hello","timestamp":1700000000000i64});
         let line = s.line(&id, &message, false);
         assert!(s.remember(&id, &line));
         s.close(&id);
@@ -1531,248 +1751,18 @@ mod tests {
         assert!(s.remember(&id, &line));
         drain(&mut rx);
         s.send(&id, "racing echo");
-        let ack = s.next_ack;
         let ts = Utc::now().timestamp_millis();
-        s.event("irc:event:message",json!({"serverId":"net","channel":"#rust","id":"echo1","nick":"alice","message":"racing echo","timestamp":ts}));
-        s.ack(ack, json!({"ok":true}));
-        let lines = drain(&mut rx)
-            .into_iter()
-            .filter(|e| matches!(e, BackendEvent::LineAdded { .. }))
-            .count();
-        assert_eq!(lines, 1);
-    }
-    #[test]
-    fn read_updates_wait_for_initial_sync_and_preserve_highlights() {
-        let (mut s, mut rx) = state();
-        let id = s.open("net", "#rust");
-        s.sync();
-        let ack = s.next_ack;
-        s.event("irc:event:message",json!({"serverId":"net","channel":"#rust","nick":"bob","message":"hi alice","timestamp":1700000001000i64}));
-        s.command(Command::Read(id.clone()));
-        assert!(s.pending_reads.contains(&id));
-        assert!(!s.out.iter().any(|p| p.contains("sync:set")));
-        s.ack(
-            ack,
-            json!({"lastseen":{"net:#rust":1700000000000i64,"other:#chan":1000}}),
-        );
-        assert!(s.out.back().unwrap().contains("other:#chan"));
-        let activity = drain(&mut rx)
-            .into_iter()
-            .find(|e| matches!(e, BackendEvent::ActivityChanged { .. }))
-            .unwrap();
-        assert!(matches!(
-            activity,
-            BackendEvent::ActivityChanged {
-                activity: BufferActivity::Highlight,
-                unread_count: 1,
-                ..
-            }
-        ));
-        // The same read state again (our own update echoed back, or another
-        // buffer's change) sends nothing: it would redraw the buffer list.
-        s.merge_seen(&json!({"net:#rust":1700000000000i64}));
-        drain(&mut rx);
-        s.merge_seen(&json!({"net:#rust":1700000000000i64}));
-        assert!(!drain(&mut rx).iter().any(|e| matches!(e, BackendEvent::ActivityChanged { .. })));
+        s.event("message", json!({"serverId":"net","channel":"#rust","nick":"alice","message":"racing echo","timestamp":ts,"self":true}));
+        answer(&mut s, "messages", Ok(json!({"ok":true})));
+        assert_eq!(drain(&mut rx).into_iter().filter(|e| matches!(e, BackendEvent::LineAdded { .. })).count(), 1);
     }
 
-    async fn receive_event(
-        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        wanted: &str,
-    ) -> (u64, Value) {
-        loop {
-            let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            if let Message::Text(text) = message {
-                if let Ok(Packet::Event(name, value)) = protocol::decode(&text) {
-                    if name == wanted {
-                        let body = &text[2..];
-                        let begin = body.find('[').unwrap();
-                        return (body[..begin].parse().unwrap_or(0), value);
-                    }
-                }
-            }
-        }
-    }
-    async fn mock_api(listener: &tokio::net::TcpListener) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![];
-        while !request.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            stream.read_exact(&mut byte).await.unwrap();
-            request.push(byte[0]);
-        }
-        let request = String::from_utf8(request).unwrap();
-        assert!(request.starts_with("GET /api/servers HTTP/1.1"));
-        assert!(request
-            .to_lowercase()
-            .contains("authorization: bearer test-token"));
-        let body = r#"[{"id":"net","name":"Test","nickname":"alice"}]"#;
-        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
-    }
-    #[tokio::test]
-    #[expect(clippy::result_large_err, reason = "tungstenite fixes the error type of the handshake callback")]
-    async fn mock_service_authenticates_pongs_loads_history_sends_and_closes() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            mock_api(&listener).await;
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_hdr_async(
-                stream,
-                |req: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                    assert_eq!(req.uri().path(), "/socket.io/");
-                    assert_eq!(req.uri().query(), Some("EIO=4&transport=websocket"));
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap();
-            socket
-                .send(Message::Text(
-                    r#"0{"sid":"mock","pingInterval":25000,"pingTimeout":20000}"#.into(),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(
-                socket.next().await.unwrap().unwrap(),
-                Message::Text(r#"40{"token":"test-token"}"#.into())
-            );
-            socket
-                .send(Message::Text(r#"40{"sid":"namespace"}"#.into()))
-                .await
-                .unwrap();
-            let (ack, _) = receive_event(&mut socket, "sync:get").await;
-            socket
-                .send(Message::Text(format!("43{}[{{\"lastseen\":{{}}}}]", ack)))
-                .await
-                .unwrap();
-            socket.send(Message::Text("2".into())).await.unwrap();
-            assert_eq!(
-                socket.next().await.unwrap().unwrap(),
-                Message::Text("3".into())
-            );
-            socket
-                .send(Message::Text(
-                    r##"42["irc:event:channels-sync",{"serverId":"net","channels":["#rust"]}]"##
-                        .into(),
-                ))
-                .await
-                .unwrap();
-            let (ack, payload) = receive_event(&mut socket, "history:get").await;
-            assert_eq!(payload["target"], "#rust");
-            socket.send(Message::Text(format!("43{}[{{\"messages\":[{{\"id\":\"m1\",\"nick\":\"bob\",\"text\":\"hello\",\"timestamp\":1700000000000}}]}}]",ack))).await.unwrap();
-            let (ack, payload) = receive_event(&mut socket, "irc:send-message").await;
-            assert_eq!(payload["message"], "world");
-            socket
-                .send(Message::Text(format!("43{}[{{\"ok\":true}}]", ack)))
-                .await
-                .unwrap();
-            // Closing the UI connection must not disconnect the cloud IRC network.
-            assert!(matches!(
-                socket.next().await.unwrap().unwrap(),
-                Message::Close(_)
-            ));
-        });
-        let config = InjectedConfig {
-            host: "127.0.0.1".into(),
-            port,
-            token: "test-token".into(),
-            use_ssl: false,
-            auto_reconnect: false,
-        };
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let (commands, mut rx) = mpsc::unbounded_channel();
-        let connected = Arc::new(AtomicBool::new(false));
-        let c = connected.clone();
-        let task = tokio::spawn(async move {
-            session(&config, tx, egui::Context::default(), &mut rx, &c).await
-        });
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut saw_connected = false;
-            loop {
-                match events.recv().await.unwrap() {
-                    BackendEvent::Connected => saw_connected = true,
-                    BackendEvent::LinesLoaded { lines, .. } if !lines.is_empty() => {
-                        assert!(saw_connected);
-                        assert_eq!(lines[0].message, "hello");
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            commands
-                .send(Command::Send(buffer_id("net", "#rust"), "world".into()))
-                .unwrap();
-            loop {
-                if let BackendEvent::LineAdded { line, .. } = events.recv().await.unwrap() {
-                    assert_eq!(line.message, "world");
-                    break;
-                }
-            }
-            commands.send(Command::Disconnect).unwrap();
-            assert!(matches!(task.await.unwrap(), Err(Failure::Stop)));
-            server.await.unwrap();
-        })
-        .await
-        .unwrap();
-    }
-    #[tokio::test]
-    async fn rejected_token_stops_without_reconnect() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            mock_api(&listener).await;
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            socket
-                .send(Message::Text(
-                    r#"0{"pingInterval":25000,"pingTimeout":20000}"#.into(),
-                ))
-                .await
-                .unwrap();
-            socket.next().await.unwrap().unwrap();
-            socket
-                .send(Message::Text(
-                    r#"44{"message":"Authentication error"}"#.into(),
-                ))
-                .await
-                .unwrap();
-        });
-        let config = Arc::new(InjectedConfig {
-            host: "127.0.0.1".into(),
-            port,
-            token: "test-token".into(),
-            use_ssl: false,
-            auto_reconnect: true,
-        });
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let (_commands, rx) = mpsc::unbounded_channel();
-        let connected = Arc::new(AtomicBool::new(false));
-        spawn(config, tx, egui::Context::default(), rx, connected.clone());
-        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(event, BackendEvent::AuthError(_)));
-        assert!(!connected.load(Ordering::Relaxed));
-        assert!(tokio::time::timeout(Duration::from_secs(1), events.recv())
-            .await
-            .unwrap()
-            .is_none());
-        server.await.unwrap();
-    }
     #[test]
     fn channel_info_gives_the_mode_letters() {
         assert_eq!(channel_info_modes(&json!({"channel":"#a","raw_modes":"+ntk","raw_params":["key"]})).as_deref(), Some("+knt"));
         assert_eq!(channel_info_modes(&json!({"channel":"#a","modes":[{"mode":"+t","param":null},{"mode":"+n"}]})).as_deref(), Some("+nt"));
         assert_eq!(channel_info_modes(&json!({"channel":"#a","modes":"+s"})).as_deref(), Some("+s"));
         assert_eq!(channel_info_modes(&json!({"channel":"#a","topic":"hi"})), None);
-        // As Injected sends them: the modes reply, then the creation time with no modes.
         assert_eq!(channel_info_modes(&json!({"channel":"#DNSK","modes":"+pmtnl 71\r\n"})).as_deref(), Some("+lmnpt"));
         assert_eq!(channel_info_modes(&json!({"channel":"#DNSK","modes":""})), None);
     }
@@ -1780,16 +1770,17 @@ mod tests {
     #[test]
     fn bare_topic_prints_the_topic_and_who_set_it() {
         let (mut s, mut rx) = state();
-        s.event("irc:event:channels-sync",json!({"serverId":"net","channels":["#DNSK"]}));
+        s.event("channels-sync", json!({"serverId":"net","channels":["#DNSK"]}));
         drain(&mut rx);
         let id = buffer_id("net", "#dnsk");
         s.command(Command::Send(id.clone(), "/topic".into()));
+        assert_eq!(last(&s), r##"Post /networks/net/raw? {"line":"TOPIC #DNSK"}"##);
         for (command, params) in [
             ("332", json!(["rnocx", "#DNSK", "Hello world\r\n"])),
             ("333", json!(["rnocx", "#DNSK", "dnsk!dnsk@dnsk.dj", "1787280656\r\n"])),
             ("333", json!(["rnocx", "#DNSK", "again!a@b", "1"])),
         ] {
-            s.event("irc:event:raw", json!({"serverId":"net","command":command,"params":params}));
+            s.event("raw", json!({"serverId":"net","command":command,"params":params}));
         }
         let printed: Vec<String> = drain(&mut rx).into_iter().filter_map(|e| match e {
             BackendEvent::LineAdded { buffer_id, line } if buffer_id == id => Some(line.message),
@@ -1803,18 +1794,18 @@ mod tests {
     #[test]
     fn channel_list_is_asked_raw_and_collected_from_raw_replies() {
         let (mut s, mut rx) = state();
-        s.event("irc:event:raw",json!({"serverId":"net","command":"005","params":["alice","ELIST=CMNTU","are supported"]}));
+        s.event("raw", json!({"serverId":"net","command":"005","params":["alice","ELIST=CMNTU","are supported"]}));
         let status = s.open("net", "@status");
         drain(&mut rx);
         s.command(Command::List(status.clone(), 10));
-        assert!(s.out.back().unwrap().contains(r#""raw":"LIST >9""#), "{:?}", s.out.back());
+        assert!(last(&s).contains(r#""line":"LIST >9""#), "{}", last(&s));
         for (command, params) in [
             ("321", json!(["alice","Channel","Users Name"])),
             ("322", json!(["alice","#rust","842","The Rust language\r\n"])),
             ("322", json!(["alice","#linux","1412",""])),
             ("323", json!(["alice","End of /LIST"])),
         ] {
-            s.event("irc:event:raw", json!({"serverId":"net","command":command,"params":params}));
+            s.event("raw", json!({"serverId":"net","command":command,"params":params}));
         }
         let lists: Vec<(String, Vec<String>, bool)> = drain(&mut rx).into_iter().filter_map(|e| match e {
             BackendEvent::ChannelList { buffer_id, channels, done, .. } => Some((buffer_id, channels.into_iter().map(|c| c.name).collect(), done)),
@@ -1824,10 +1815,10 @@ mod tests {
     }
 
     #[test]
-    fn typing_comes_in_as_events_and_goes_out_as_a_volatile_emit() {
+    fn typing_comes_in_as_events() {
         let (mut s, mut rx) = state();
-        s.event("irc:event:connection-state", json!({"serverId":"net","status":"connected","nickname":"alice"}));
-        s.event("irc:event:channels-sync", json!({"serverId":"net","channels":["#rust"]}));
+        s.event("connection-state", json!({"serverId":"net","status":"connected","nickname":"alice"}));
+        s.event("channels-sync", json!({"serverId":"net","channels":["#rust"]}));
         drain(&mut rx);
         let typing = |rx: &mut mpsc::UnboundedReceiver<BackendEvent>| -> Vec<(String, String, TypingState)> {
             drain(rx).into_iter().filter_map(|e| match e {
@@ -1835,49 +1826,26 @@ mod tests {
                 _ => None,
             }).collect()
         };
-        s.event("irc:event:typing", json!({"serverId":"net","nick":"Bob","target":"#Rust","state":"active"}));
+        s.event("typing", json!({"serverId":"net","nick":"Bob","target":"#Rust","state":"active"}));
         assert_eq!(typing(&mut rx), [(buffer_id("net", "#rust"), "Bob".into(), TypingState::Active)]);
-        // A private chat is the sender's buffer, and anything but active is done.
-        s.event("irc:event:typing", json!({"serverId":"net","nick":"Bob","target":"alice","state":"done"}));
+        s.event("typing", json!({"serverId":"net","nick":"Bob","target":"alice","state":"done"}));
         assert_eq!(typing(&mut rx), [(buffer_id("net", "bob"), "Bob".into(), TypingState::Done)]);
-        // Our own echo is ignored.
-        s.event("irc:event:typing", json!({"serverId":"net","nick":"alice","target":"#rust","state":"active"}));
+        s.event("typing", json!({"serverId":"net","nick":"alice","target":"#rust","state":"active"}));
         assert!(typing(&mut rx).is_empty());
-
-        s.command(Command::Typing(buffer_id("net", "#rust"), TypingState::Paused));
-        let sent = s.out.back().unwrap();
-        assert!(sent.contains("irc:send-typing") && sent.contains(r#""state":"paused""#) && sent.contains(r##""target":"#rust""##), "{sent}");
-    }
-
-    #[test]
-    fn other_commands_go_to_the_server_as_raw_lines() {
-        let (mut s, mut rx) = state();
-        s.event("irc:event:channels-sync",json!({"serverId":"net","channels":["#rust"]}));
-        drain(&mut rx);
-        let sent = |s: &mut State, text: &str| {
-            s.command(Command::Send(buffer_id("net", "#rust"), text.into()));
-            s.out.back().unwrap().clone()
-        };
-        assert!(sent(&mut s, "/kick bob flooding").contains(r#""raw":"KICK #rust bob :flooding""#));
-        assert!(sent(&mut s, "/op bob").contains(r#""raw":"MODE #rust +o bob""#));
-        assert!(sent(&mut s, "/mode #rust +m").contains(r#""raw":"mode #rust +m""#));
-        assert!(sent(&mut s, "/spamfilter").contains(r#""raw":"spamfilter""#));
-        assert!(sent(&mut s, "/notice bob hi").contains(r#""raw":"notice bob hi""#));
     }
 
     #[test]
     fn ctcp_is_sent_raw_and_its_reply_shows_in_the_server_buffer() {
         let (mut s, mut rx) = state();
-        s.event("irc:event:channels-sync",json!({"serverId":"net","channels":["#rust"]}));
+        s.event("channels-sync", json!({"serverId":"net","channels":["#rust"]}));
         drain(&mut rx);
         s.command(Command::Send(buffer_id("net", "#rust"), "/ctcp bob version".into()));
-        assert!(s.out.back().unwrap().contains(r#""raw":"PRIVMSG bob :\u0001VERSION\u0001""#), "{:?}", s.out.back());
-        // As Injected sends it: its own event, beside the raw NOTICE line.
-        s.event("irc:event:raw",json!({"serverId":"net","command":"NOTICE","params":["alice","\u{1}VERSION irssi 1.4\u{1}\r\n"]}));
-        s.event("irc:event:ctcp",json!({"serverId":"net","isReply":true,"message":"VERSION irssi 1.4","nick":"bob","target":"alice","timestamp":1793679147361i64,"type":"VERSION"}));
+        assert!(last(&s).contains(r#""line":"PRIVMSG bob :\u0001VERSION\u0001""#), "{}", last(&s));
+        s.event("raw", json!({"serverId":"net","command":"NOTICE","params":["alice","\u{1}VERSION irssi 1.4\u{1}\r\n"]}));
+        s.event("ctcp", json!({"serverId":"net","isReply":true,"message":"VERSION irssi 1.4","nick":"bob","target":"alice","timestamp":1793679147361i64,"type":"VERSION"}));
         let sent = (Utc::now().timestamp_millis() - 120).to_string();
-        s.event("irc:event:ctcp",json!({"serverId":"net","isReply":true,"message":format!("PING {sent}"),"nick":"bob","target":"alice","type":"PING"}));
-        s.event("irc:event:ctcp",json!({"serverId":"net","isReply":false,"message":"VERSION","nick":"carol","target":"alice","type":"VERSION"}));
+        s.event("ctcp", json!({"serverId":"net","isReply":true,"message":format!("PING {sent}"),"nick":"bob","target":"alice","type":"PING"}));
+        s.event("ctcp", json!({"serverId":"net","isReply":false,"message":"VERSION","nick":"carol","target":"alice","type":"VERSION"}));
         let status = buffer_id("net", "@status");
         let printed: Vec<String> = drain(&mut rx).into_iter().filter_map(|e| match e {
             BackendEvent::LineAdded { buffer_id, line } if buffer_id == status => Some(line.message),
@@ -1890,4 +1858,177 @@ mod tests {
         assert_eq!(printed[3], "CTCP requested by carol: VERSION");
     }
 
+    // A small HTTP server for the session: JSON answers, and an event stream that
+    // stays open until the client goes.
+    mod mock {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpStream;
+
+        pub struct Request {
+            pub head: String,
+            pub body: String,
+        }
+        pub async fn read(stream: &mut BufReader<TcpStream>) -> Request {
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            Request { head, body: String::from_utf8(body).unwrap() }
+        }
+        pub async fn json(stream: &mut BufReader<TcpStream>, status: &str, body: &str) {
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_service_streams_events_loads_history_sends_and_closes() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let accept = || async { BufReader::new(listener.accept().await.unwrap().0) };
+            let mut c = accept().await;
+            let r = mock::read(&mut c).await;
+            assert!(r.head.starts_with("GET /api/v1/me HTTP/1.1"), "{}", r.head);
+            assert!(r.head.to_lowercase().contains("authorization: bearer inj_pat_test"));
+            mock::json(&mut c, "200 OK", r#"{"id":1,"username":"alice","token":{"scopes":["read","send"]}}"#).await;
+            let mut c = accept().await;
+            assert!(mock::read(&mut c).await.head.starts_with("GET /api/v1/networks HTTP/1.1"));
+            mock::json(&mut c, "200 OK", r#"{"networks":[{"id":"net","name":"Test","nickname":"alice","state":{"status":"disconnected"}}]}"#).await;
+            // The stream, its first event split inside a character.
+            let mut events = accept().await;
+            let r = mock::read(&mut events).await;
+            assert!(r.head.starts_with("GET /api/v1/events?events=message%2C"), "{}", r.head);
+            assert!(r.head.contains("raw"));
+            let stream = events.get_mut();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").await.unwrap();
+            stream.write_all(b"event: ready\ndata: {\"time\":1}\n\n: keep-alive\n\n").await.unwrap();
+            let sync = "event: channels-sync\ndata: {\"serverId\":\"net\",\"channels\":[\"#rust\"],\"users\":{\"#rust\":[{\"nick\":\"bøb\"}]}}\n\n".as_bytes();
+            let split = sync.iter().position(|&b| b == 0xC3).unwrap() + 1;
+            stream.write_all(&sync[..split]).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            stream.write_all(&sync[split..]).await.unwrap();
+            // Read markers, history for the channel, then the channel list for its modes.
+            let mut c = accept().await;
+            assert!(mock::read(&mut c).await.head.starts_with("GET /api/v1/networks/net/read-state "));
+            mock::json(&mut c, "200 OK", r##"{"readState":[{"target":"#rust","lastReadTimestamp":1}]}"##).await;
+            let mut c = accept().await;
+            let r = mock::read(&mut c).await;
+            assert!(r.head.starts_with("GET /api/v1/networks/net/messages?target=%23rust&limit=100 "), "{}", r.head);
+            mock::json(&mut c, "200 OK", r#"{"messages":[{"id":1,"type":"privmsg","nick":"bob","text":"hello","timestamp":1700000000000}],"nextBefore":null}"#).await;
+            let mut c = accept().await;
+            assert!(mock::read(&mut c).await.head.starts_with("GET /api/v1/networks/net/channels "));
+            mock::json(&mut c, "200 OK", r##"{"channels":[{"name":"#rust","modes":"+nt"}]}"##).await;
+            let mut c = accept().await;
+            let r = mock::read(&mut c).await;
+            assert!(r.head.starts_with("POST /api/v1/networks/net/messages "), "{}", r.head);
+            assert_eq!(r.body, r##"{"target":"#rust","text":"world","type":"message"}"##);
+            mock::json(&mut c, "200 OK", r#"{"ok":true,"timestamp":1700000001000}"#).await;
+            // The stream stays open until the client closes it; nothing is sent to
+            // disconnect the network.
+            let mut rest = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut events, &mut rest).await;
+        });
+        let config = InjectedConfig {
+            host: "127.0.0.1".into(),
+            port,
+            token: "inj_pat_test".into(),
+            use_ssl: false,
+            auto_reconnect: false,
+        };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let (commands, mut rx) = mpsc::unbounded_channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let c = connected.clone();
+        let task = tokio::spawn(async move {
+            session(&config, tx, egui::Context::default(), &mut rx, &c).await
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut saw_connected = false;
+            let mut saw_members = false;
+            loop {
+                match events.recv().await.unwrap() {
+                    BackendEvent::Connected => saw_connected = true,
+                    BackendEvent::NicklistLoaded { nicks, .. } => saw_members = nicks[0].name == "bøb",
+                    BackendEvent::LinesLoaded { lines, .. } if !lines.is_empty() => {
+                        assert!(saw_connected && saw_members);
+                        assert_eq!(lines[0].message, "hello");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            loop {
+                if let BackendEvent::ModesChanged { modes, .. } = events.recv().await.unwrap() {
+                    assert_eq!(modes, "+nt");
+                    break;
+                }
+            }
+            commands.send(Command::Send(buffer_id("net", "#rust"), "world".into())).unwrap();
+            loop {
+                if let BackendEvent::LineAdded { line, .. } = events.recv().await.unwrap() {
+                    assert_eq!(line.message, "world");
+                    break;
+                }
+            }
+            // Give the send time to reach the server before closing.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            commands.send(Command::Disconnect).unwrap();
+            assert!(matches!(task.await.unwrap(), Err(Failure::Stop)));
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn refused(status: &str, body: &'static str) -> BackendEvent {
+        use tokio::io::BufReader;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = status.to_owned();
+        let server = tokio::spawn(async move {
+            let mut c = BufReader::new(listener.accept().await.unwrap().0);
+            mock::read(&mut c).await;
+            mock::json(&mut c, &status, body).await;
+        });
+        let config = Arc::new(InjectedConfig {
+            host: "127.0.0.1".into(),
+            port,
+            token: "inj_pat_old".into(),
+            use_ssl: false,
+            auto_reconnect: true,
+        });
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let (_commands, rx) = mpsc::unbounded_channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        spawn(config, tx, egui::Context::default(), rx, connected.clone());
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        assert!(!connected.load(Ordering::Relaxed));
+        // No reconnect after an auth error.
+        assert!(tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap().is_none());
+        server.await.unwrap();
+        event
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_stops_without_reconnect() {
+        let event = refused("401 Unauthorized", r#"{"error":"Invalid token","code":"invalid_token"}"#).await;
+        assert!(matches!(event, BackendEvent::AuthError(m) if m.contains("API tokens")));
+    }
+
+    #[tokio::test]
+    async fn a_token_without_send_scope_is_refused_by_name() {
+        let event = refused("200 OK", r#"{"id":1,"username":"alice","token":{"scopes":["read"]}}"#).await;
+        assert!(matches!(event, BackendEvent::AuthError(m) if m.contains("send scope")));
+    }
 }

@@ -366,7 +366,7 @@ impl WeeChatApp {
         ui.checkbox(&mut self.show_channel_modes, "Show channel modes (such as [+nt]) before the topic");
         ui.checkbox(&mut self.show_typing, "Show who is typing");
         ui.checkbox(&mut self.send_typing, "Tell others when I'm typing");
-        hint(ui, "Shows or sends IRCv3 typing indicators. On IRC, soju and ZNC they need a server that takes message tags, Injected has its own. A WeeChat relay needs relay API 0.7.0 (WeeChat's development branch). Sending lets others see when you start and stop typing.");
+        hint(ui, "Shows or sends IRCv3 typing indicators. On IRC, soju and ZNC they need a server that takes message tags. Injected only shows who else is typing, since its API can't send yours. A WeeChat relay needs relay API 0.7.0 (WeeChat's development branch). Sending lets others see when you start and stop typing.");
         ui.checkbox(&mut self.show_filtered_lines, "Show filtered lines");
         hint(ui, "Joins, parts and quits the smart filter hides, lines from ignored nicks, and on WeeChat whatever its /filter rules hide. A buffer can differ: right-click it, Filtered lines.");
         ui.horizontal(|ui| {
@@ -1181,7 +1181,7 @@ impl WeeChatApp {
 
     fn privatebin_section(&mut self, ui: &mut egui::Ui) {
         section_heading(ui, "Text pastes (PrivateBin)");
-        hint(ui, "When you paste several lines, Share as PrivateBin paste sends a link instead, on IRC, soju, ZNC and WeeChat (Injected has its own pastes). The text is encrypted on this computer and the key is only in the link, so the server can't read it. No account is used; the server sees only your IP address.");
+        hint(ui, "When you paste several lines, Share as PrivateBin paste sends a link instead, on IRC, soju, ZNC, Injected and WeeChat. The text is encrypted on this computer and the key is only in the link, so the server can't read it. No account is used; the server sees only your IP address.");
         egui::Grid::new("privatebin_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Server URL:");
             ui.vertical(|ui| {
@@ -1335,27 +1335,6 @@ impl WeeChatApp {
     }
 
     fn connections_contents(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        if let Some(receiver) = &self.injected_import.receiver {
-            match receiver.try_recv() {
-                Ok(result) => {
-                    self.injected_import.receiver = None;
-                    match result {
-                        Ok(session) if self.conn_show_add && self.editing_profile.backend_type == BackendType::Injected => {
-                            self.editing_password = session.token;
-                            self.injected_import.message = Some(format!("Signed in as {}. Save the connection to use it.", session.username));
-                        }
-                        Ok(_) => self.injected_import.message = None,
-                        Err(error) => self.injected_import.message = Some(error),
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.injected_import.receiver = None;
-                    self.injected_import.message = Some("Sign-in stopped. Please retry.".into());
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)),
-            }
-        }
-
         let accent_color = p.accent;
 
         // Pending deferred actions
@@ -1400,10 +1379,9 @@ impl WeeChatApp {
                                     self.editing_profile.accept_invalid_certs = false;
                                     self.editing_profile.ssh_enabled = false;
                                     self.editing_password.clear();
-                                    self.injected_import = Default::default();
                                 }
                             });
-                            if previous_backend != self.editing_profile.backend_type { self.editing_password.clear(); self.injected_import = Default::default(); }
+                            if previous_backend != self.editing_profile.backend_type { self.editing_password.clear(); }
                             ui.end_row();
                             ui.label("Host:");
                             ui.add(egui::TextEdit::singleline(&mut self.editing_profile.host).desired_width(240.0));
@@ -1451,38 +1429,15 @@ impl WeeChatApp {
                                 ui.add(egui::TextEdit::singleline(&mut self.editing_profile.channel).desired_width(240.0).hint_text("#channel (optional)"));
                                 ui.end_row();
                             }
-                            ui.label(if self.editing_profile.backend_type == BackendType::Injected { "Session token:" } else { "Password:" });
+                            ui.label(if self.editing_profile.backend_type == BackendType::Injected { "API token:" } else { "Password:" });
                             ui.add(egui::TextEdit::singleline(&mut self.editing_password).password(true).desired_width(240.0));
                             ui.end_row();
                         });
                         if self.editing_profile.backend_type == BackendType::Injected {
-                            hint(ui, "Sign in through Injected's official page. You can also import an existing desktop session or enter a token manually.");
-                            let official = self.editing_profile.host == "injected-irc.com" && self.editing_profile.port == "443" && self.editing_profile.use_ssl;
-                            ui.add_enabled_ui(official && self.injected_import.receiver.is_none(), |ui| {
-                                ui.horizontal(|ui| {
-                                    #[cfg(web_login)]
-                                    if ui.button("Sign in to Injected…").clicked() {
-                                        crate::relay::injected::web_login::start(&mut self.injected_import, ui.ctx().clone());
-                                    }
-                                    if ui.button("Import Injected session").clicked() {
-                                        self.injected_import.message = None;
-                                        self.injected_import.receiver = Some(crate::relay::injected::login::start(None, ui.ctx().clone()));
-                                    }
-                                    if ui.button("Choose data folder…").clicked() {
-                                        if let Some(folder) = rfd::FileDialog::new().set_title("Choose the Injected app data folder or its Local Storage/leveldb folder").pick_folder() {
-                                            self.injected_import.message = None;
-                                            self.injected_import.receiver = Some(crate::relay::injected::login::start(Some(folder), ui.ctx().clone()));
-                                        }
-                                    }
-                                });
-                            });
-                            if !official { hint(ui, "Session import is available for injected-irc.com with TLS on port 443. Custom endpoints use a manually entered token."); }
-                            if self.injected_import.receiver.is_some() {
-                                ui.label("Waiting for Injected sign-in or session verification…");
-                                if ui.button("Cancel sign-in").clicked() { self.injected_import = Default::default(); }
+                            hint(ui, "Create a token on injected-irc.com under Account settings → API tokens, and give it the read and send scopes. Add manage if you want /connect, /reconnect and /disconnect. Tokens start with inj_pat_ and are shown only once.");
+                            if !self.editing_password.trim().is_empty() && !self.editing_password.trim().starts_with("inj_pat_") {
+                                hint(ui, "That doesn't look like an API token. The old session tokens from the Injected app no longer work here.");
                             }
-                            if let Some(message) = &self.injected_import.message { hint(ui, message); }
-                            hint(ui, "The masked token field also accepts a token manually. Save token in keychain keeps it for future connections.");
                         }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -1513,7 +1468,6 @@ impl WeeChatApp {
                             ).clicked() {
                                 match self.save_edited_profile() {
                                     Ok(()) => {
-                                        self.injected_import = Default::default();
                                         self.conn_show_add = false;
                                         self.editing_profile = ConnectionProfile::default();
                                         self.editing_password.clear();
@@ -1525,7 +1479,6 @@ impl WeeChatApp {
                                 }
                             }
                             if ui.button("Cancel").clicked() {
-                                self.injected_import = Default::default();
                                 self.conn_show_add = false;
                                 self.editing_profile = ConnectionProfile::default();
                                 self.editing_password.clear();
@@ -1587,7 +1540,7 @@ impl WeeChatApp {
                                         if ui.button("Disconnect").clicked() { do_disconnect = Some(prefix.clone()); }
                                     } else if self.conn_connect_idx == Some(idx) {
                                         // Inline password prompt — shown only when passwords aren't cached/stored.
-                                        ui.add(egui::TextEdit::singleline(&mut self.editing_password).password(true).hint_text(if profile.backend_type == BackendType::Injected { "Session token…" } else { "Password…" }).desired_width(110.0));
+                                        ui.add(egui::TextEdit::singleline(&mut self.editing_password).password(true).hint_text(if profile.backend_type == BackendType::Injected { "API token…" } else { "Password…" }).desired_width(110.0));
                                         if let Some(what) = profile.ssh_secret_needed() {
                                             ui.add(egui::TextEdit::singleline(&mut self.editing_ssh_password).password(true).hint_text(format!("{what}…")).desired_width(110.0));
                                         }
@@ -1699,14 +1652,12 @@ impl WeeChatApp {
                 self.editing_password = load(profile.keyring_host_key());
                 self.editing_ssh_password = load(profile.ssh_keyring_key());
                 self.profile_save_error = keychain_error.map(|e| format!("The keychain couldn't be read, so the saved password isn't shown: {e}"));
-                self.injected_import = Default::default();
                 self.editing_profile = profile.clone();
                 self.editing_profile_idx = Some(idx);
                 self.conn_show_add = true;
             }
         }
         if toggle_add {
-            self.injected_import = Default::default();
             self.editing_profile = ConnectionProfile::default();
             self.editing_password.clear();
             self.editing_ssh_password.clear();

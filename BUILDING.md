@@ -26,12 +26,11 @@ Notifications only work from the `.app` bundle, not from `target/release/weechat
 ## Linux
 
 Besides Rust, a build needs a C compiler, perl and make (OpenSSL is built from
-source), and WebKitGTK 4.1 for the [Injected](docs/injected.md) sign-in window,
-which the default build includes:
+source):
 
 ```bash
-sudo dnf install gcc perl make webkit2gtk4.1-devel                # Fedora, RHEL
-sudo apt-get install build-essential perl libwebkit2gtk-4.1-dev   # Debian, Ubuntu
+sudo dnf install gcc perl make                # Fedora, RHEL
+sudo apt-get install build-essential perl     # Debian, Ubuntu
 
 git clone https://github.com/rnocx/WeeChatRS.git
 cd WeeChatRS
@@ -39,13 +38,8 @@ cargo build --release
 # output: ./target/release/weechat-rs
 ```
 
-The binary then needs WebKitGTK 4.1 at run time too (`webkit2gtk4.1`,
-`libwebkit2gtk-4.1-0`). To build without the sign-in window, and without WebKitGTK,
-use `cargo build --release --no-default-features`. That binary starts the sign-in
-window from a separate `weechat-rs-login` next to it, as the release zips do (see
-below); without one, Injected connections sign in by importing the desktop app's
-session or with a token. Window system, D-Bus and
-keyring support need no development packages either way: they are loaded at run
+Window system, D-Bus and
+keyring support need no development packages: they are loaded at run
 time or written in Rust.
 
 That binary is for your own machine: it needs your distro's glibc or newer. For
@@ -59,17 +53,9 @@ zips that run on any distro from 2018 on, as released, use `./build-linux.sh`:
 
 It builds with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) against
 glibc 2.28, the same way the release workflow does, on any Linux distro or on macOS.
-`weechat-rs` is built without the Injected sign-in window (`--no-default-features`),
-so it doesn't depend on WebKitGTK. The window is a separate `weechat-rs-login`, which
-links WebKitGTK 4.1 and is built in an Ubuntu 22.04 container
-(`docker/Dockerfile.linux-login`, with Docker or Podman), so it needs glibc 2.34 and
-WebKitGTK 4.1 at run time; `weechat-rs` starts it when you sign in, and says which
-package to install if WebKitGTK is missing. Without Docker or Podman, or with
-`--no-login-helper`, the zips leave it out. By hand, on a distro with
-`libwebkit2gtk-4.1-dev`: `cargo build --release --bin weechat-rs-login`. It also needs `zip`,
-and fetches cargo-zigbuild and zig into `~/.cache` with python3 unless both are
+It also needs `zip`, and fetches cargo-zigbuild and zig into `~/.cache` with python3 unless both are
 installed; it says what is missing and how to install it. Each zip holds the
-binary, the login helper, a `weechatrs.desktop` entry, icons and `install.sh`. To install from the
+binary, a `weechatrs.desktop` entry, icons and `install.sh`. To install from the
 zip:
 
 ```bash
@@ -98,16 +84,12 @@ cargo build --release
 # output: target\release\weechat-rs.exe
 ```
 
-The [Injected](docs/injected.md) sign-in window uses the Microsoft Edge WebView2
-Runtime, part of Windows 11 and most Windows 10 installs; install it if the window
-doesn't open. `--no-default-features` builds without it.
-
 ## Windows — WSL 2 (Linux build, runs on Windows desktop via WSLg)
 
 WSL 2 on Windows 11 (or Windows 10 21H2+) with WSLg supports native GUI apps — no X server needed:
 
 ```bash
-sudo apt-get install build-essential perl libwebkit2gtk-4.1-dev
+sudo apt-get install build-essential perl
 
 git clone https://github.com/rnocx/WeeChatRS.git
 cd WeeChatRS
@@ -118,8 +100,8 @@ cargo build --release
 ## Cross-compile for Windows from macOS or Linux
 
 `./build-windows.sh` builds the release zip,
-`dist/windows/WeeChatRS-<version>-windows-x86_64.zip`, with `weechat-rs.exe` and
-`WebView2Loader.dll`. It uses the MinGW
+`dist/windows/WeeChatRS-<version>-windows-x86_64.zip`, with `weechat-rs.exe` in it.
+It uses the MinGW
 cross-compiler when it's installed:
 
 ```bash
@@ -141,10 +123,6 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 # output: target/x86_64-pc-windows-gnu/release/weechat-rs.exe
 ```
 
-The .exe needs `WebView2Loader.dll` in the same folder, or Windows won't start it: the
-Injected sign-in window links to it. The build leaves it in
-`target/x86_64-pc-windows-gnu/release/build/webview2-com-sys-*/out/x64/`. A build with
-`--no-default-features` has no sign-in window and doesn't need it.
 
 ## Flatpak and Microsoft Store (MSIX)
 

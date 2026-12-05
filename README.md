@@ -27,7 +27,7 @@ Download the latest release from [GitHub](https://github.com/rnocx/WeeChatRS/rel
 | Platform | File | Notes |
 | :--- | :--- | :--- |
 | macOS (Apple Silicon + Intel) | `WeeChatRS-<version>-macos-universal.dmg` | Drag WeeChatRS to Applications. Signed and notarized. |
-| Linux x86_64 / ARM64 | `WeeChatRS-<version>-linux-<arch>.zip` | Unzip and run `./install.sh` for a per-user install (`--uninstall` removes it), or run `./weechat-rs` directly. Needs glibc 2.28 or later. The Injected sign-in window also needs WebKitGTK 4.1. |
+| Linux x86_64 / ARM64 | `WeeChatRS-<version>-linux-<arch>.zip` | Unzip and run `./install.sh` for a per-user install (`--uninstall` removes it), or run `./weechat-rs` directly. Needs glibc 2.28 or later. |
 | Windows x86_64 | `WeeChatRS-<version>-windows-x86_64.zip` | Not code-signed, so SmartScreen may warn on first launch: *More info → Run anyway*. |
 
 Checksums are in each release's `SHA256SUMS`. To build it yourself, see [BUILDING.md](BUILDING.md).
@@ -42,7 +42,7 @@ Open **Connections** (`⌘⇧C` / `Ctrl+Shift+C`) and add a connection. Pick the
 | An IRC server | **IRC** | Host, port and nick, plus a SASL username and password if you use them |
 | A soju bouncer | **IRC** | Your soju username and password |
 | A ZNC bouncer | **IRC** | Your ZNC username and password |
-| An Injected account | **Injected** | Your session token ([setup and limitations](docs/injected.md)) |
+| An Injected account | **Injected** | An API token with the read and send scopes ([setup and limitations](docs/injected.md)) |
 
 Every connection can go through an **SSH tunnel**: give the SSH server as `user@host:port` or a `~/.ssh/config` alias, and log in with your SSH agent and keys, a key file (with its passphrase) or a password, saved in the system keychain if you ask. *Test tunnel* checks the login and that the SSH server reaches the relay, and the connection log shows what ssh says. A tunnel that drops is restarted, and a connection never falls back to going around it. Connections reconnect on their own when they drop, and save their password in the keychain if you ask them to.
 
@@ -107,7 +107,7 @@ The details of both, from soju's read markers and search to ZNC's playback modul
 - **Mentions** sits at the top of the buffer list and collects the lines that mention you, from every buffer on every connection. Click one to go to that line in its buffer. Its badge counts new mentions. Also the @ button in the toolbar, `/mentions`, ⌘⇧M (Ctrl+Shift+M) and the quick switcher. On WeeChat it takes the place of the highmon buffer. Turn it off under Settings, Highlights.
 - **Filtered lines**: on IRC, soju, ZNC and Injected a join, part, quit or nick change shows only for a nick that spoke in the last five minutes, and a join appears after all when its nick speaks soon after. Right-click a buffer and pick Filtered lines to show or hide them there whatever the setting says. The `N filtered` count in its topic bar flips it too, and so does `/filtered`. WeeChat filters on its server.
 - **Channel list**: `/list` (or `/list <search>`) opens a network's channels in an entry of its own under that network, filling in as the server sends them: search names and topics, set a minimum of users (10 by default, asked of the server where it can filter), hide the channels you're in, sort by name or users, and **Join** with a click, a double-click or Enter. On every connection: on WeeChat (4.1 or later) the channels come from WeeChat's own list buffer, which the app then doesn't show separately.
-- **Pasting several lines** asks first: share them as a paste and send only its link, send them as messages (spaced out after the first few, so the server doesn't disconnect you for flooding), join them into one line, or upload them as a file. Pastes go to Injected's own service on Injected, and elsewhere to a PrivateBin server of your choice (Settings → File sharing), anonymously and encrypted on your computer, so the server can't read them. `/paste <text>` opens the same choice.
+- **Pasting several lines** asks first: share them as a paste and send only its link, send them as messages (spaced out after the first few, so the server doesn't disconnect you for flooding), join them into one line, or upload them as a file. Pastes go to a PrivateBin server of your choice (Settings → File sharing), anonymously and encrypted on your computer, so the server can't read them. `/paste <text>` opens the same choice.
 - **Aliases**: your own commands, such as `/alias ns /msg NickServ`, with `$1`, `$1-`, `$*`, `$nick` and `$channel`. Also in Settings → Chat. For IRC, soju, ZNC and Injected, since WeeChat has its own `/alias`.
 - **Spell check**: misspelled words are underlined in the input line, in one or more languages, with the system's Hunspell dictionaries or ones downloaded from Settings → Chat.
 - **`/fset`**: WeeChat's options as a table, with the default and inherited values, ranges and descriptions, switches for booleans, menus for enums, and filters. Your own fset format is put back when you leave it.
