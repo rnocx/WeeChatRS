@@ -30,8 +30,7 @@ AppStream metainfo that Flathub and software centres show.
 
 - **App ID:** `io.github.rnocx.WeeChatRS`. In a Flatpak the window's app_id uses it,
   and the app doesn't install its own desktop entry.
-- **Runtime:** GNOME 51. It includes WebKitGTK 4.1, so the Injected sign-in window is
-  built in and needs nothing installed on the host.
+- **Runtime:** GNOME 51.
 - **Permissions** (`finish-args`), kept to what portals don't cover: network;
   Wayland, with X11 as a fallback; the GPU; the keyring (Secret Service), for
   connection passwords; and for SSH tunnels the SSH agent, plus a `~/.ssh` of the
@@ -53,8 +52,7 @@ AppStream metainfo that Flathub and software centres show.
   rejects that order.
 
 Checked in a container on ARM64: it builds with no linter findings, both from the
-checkout and from a git tag. The app starts, and the sign-in window shows Injected's
-login page. Not yet checked on a real desktop, or on x86_64.
+checkout and from a git tag. The app starts. Not yet checked on a real desktop, or on x86_64.
 
 ### Publishing on Flathub
 
@@ -82,14 +80,14 @@ login page. Not yet checked on a real desktop, or on x86_64.
 ./build-msix.sh --sign    # signed with a test certificate, to install on a test PC
 ```
 
-It packs `weechat-rs.exe` and `WebView2Loader.dll` from `build-windows.sh`'s zip
+It packs `weechat-rs.exe` from `build-windows.sh`'s zip
 (building it first if needed) with `makemsix`, Microsoft's packing tool built from
 source in `docker/Dockerfile.msix`, so it runs on macOS and Linux. The manifest is
 `packaging/msix/AppxManifest.xml`, and the tile icons are made from the app icon.
 
 In the package, the app is a full-trust desktop app. Notifications use the package's
 own identity (`<package family>!WeeChatRS`) instead of registering one, so they show
-the Store app's name and icon. Settings and the WebView2 data live in the package's
+the Store app's name and icon. Settings live in the package's
 own folders, apart from a zip install's.
 
 ### Testing on Windows

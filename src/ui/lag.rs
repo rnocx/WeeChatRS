@@ -199,7 +199,7 @@ impl crate::ui::app::WeeChatApp {
             return None;
         }
         let how = match conn.backend_type {
-            BackendType::Injected => "Round trip to Injected's server. The IRC networks behind it aren't measured.",
+            BackendType::Injected => "Round trip of an API call to Injected, once a minute. The IRC networks behind it aren't measured.",
             _ => "Round trip to the WeeChat relay.",
         };
         Some((conn.label.clone(), conn.link_lag, how))

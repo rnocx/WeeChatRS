@@ -1,6 +1,6 @@
 //! Pasting several lines into the input line: instead of joining them into one,
-//! ask whether to share them as a paste and send its link (Injected's own pastes,
-//! or an anonymous PrivateBin elsewhere), send them as messages (a few at a time,
+//! ask whether to share them as an anonymous PrivateBin paste and send its link,
+//! send them as messages (a few at a time,
 //! so the server doesn't disconnect us for flooding), join them, or upload a file.
 
 use std::collections::VecDeque;
@@ -15,14 +15,6 @@ const BURST: usize = 4;
 const SPACING: Duration = Duration::from_secs(2);
 const PREVIEW_LINES: usize = 12;
 
-/// Where Share sends a paste: Injected's own service on Injected, an anonymous
-/// PrivateBin server everywhere else.
-#[derive(Clone, Copy, PartialEq)]
-enum ShareService {
-    Injected,
-    PrivateBin,
-}
-
 /// A paste that was stored: its link, and on PrivateBin the link that deletes it.
 #[derive(Clone)]
 struct Shared {
@@ -35,7 +27,6 @@ pub(crate) struct PendingPaste {
     buffer_name: String,
     text: String,
     lines: Vec<String>,
-    service: ShareService,
     shared: Option<Shared>,
     error: Option<String>,
 }
@@ -63,15 +54,6 @@ pub(crate) struct PasteQueue {
 /// The lines of a paste worth sending: without blank ones or trailing spaces.
 pub fn paste_lines(text: &str) -> Vec<String> {
     text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
-}
-
-/// Native paste uploads keep whitespace and blank lines intact. Inline sending
-/// uses the same preview; only the final newline is treated as a terminator.
-fn injected_lines(text: &str) -> Vec<String> {
-    let normalized = text.replace("\r\n", "\n");
-    let mut lines: Vec<_> = normalized.split('\n').map(str::to_string).collect();
-    if lines.last().is_some_and(String::is_empty) { lines.pop(); }
-    lines
 }
 
 /// A pasted line sent as text even when it starts with a slash: `//` sends one `/`.
@@ -113,10 +95,8 @@ fn write_private(dir: &std::path::Path, path: &std::path::Path, text: &str) -> s
 impl WeeChatApp {
     pub(crate) fn ask_about_paste(&mut self, buffer_id: String, text: String) {
         let buffer_name = self.buffer_by_id(&buffer_id).map(|b| b.name.clone()).unwrap_or_default();
-        let injected = self.client_for_buffer(&buffer_id).is_some_and(|(client,_)| client.supports_paste_upload());
-        let lines = if injected { injected_lines(&text) } else { paste_lines(&text) };
-        let service = if injected { ShareService::Injected } else { ShareService::PrivateBin };
-        self.pending_paste = Some(PendingPaste { buffer_id, buffer_name, text, lines, service, shared: None, error: None });
+        let lines = paste_lines(&text);
+        self.pending_paste = Some(PendingPaste { buffer_id, buffer_name, text, lines, shared: None, error: None });
     }
 
     /// Whether the paste's link can be sent: its conversation is open and connected.
@@ -127,7 +107,6 @@ impl WeeChatApp {
 
     pub(crate) fn show_paste_dialog(&mut self, ctx: &egui::Context, accent: Color32, muted: Color32) {
         let Some(paste) = self.pending_paste.as_ref() else { return };
-        let injected = paste.service == ShareService::Injected;
         let sharing = self.paste_share_upload.is_some();
         let uploading = self.file_share_progress.is_some();
         let can_share = self.can_share_to(&paste.buffer_id);
@@ -148,11 +127,7 @@ impl WeeChatApp {
                     }
                 });
             });
-            let about = if injected {
-                "Share the text through Injected and send only its link to this conversation.".to_string()
-            } else {
-                format!("Share sends only a link. The text is encrypted here and stored on {host}, which can't read it; no account is used.")
-            };
+            let about = format!("Share sends only a link. The text is encrypted here and stored on {host}, which can't read it; no account is used.");
             ui.label(RichText::new(about).small().color(muted));
             if !can_share {
                 ui.label("Connect to the original channel or private conversation before sharing.");
@@ -168,24 +143,18 @@ impl WeeChatApp {
             if sharing {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(if injected { "Creating Injected paste…" } else { "Encrypting and uploading…" });
+                    ui.label("Encrypting and uploading…");
                 });
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                let label = match (&paste.shared, injected) {
-                    (Some(_), _) => "Send paste link",
-                    (None, true) => "Share as Injected paste",
-                    (None, false) => "Share as PrivateBin paste",
-                };
+                let label = if paste.shared.is_some() { "Send paste link" } else { "Share as PrivateBin paste" };
                 share = ui.add_enabled(!sharing && can_share, egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(accent)).clicked();
                 send = ui.add_enabled(!sharing, egui::Button::new(format!("Send {} lines", paste.lines.len()))).clicked();
                 join = ui.add_enabled(!sharing, egui::Button::new("Paste as one line")).clicked();
-                if !injected {
-                    upload = ui.add_enabled(!sharing && !uploading, egui::Button::new("Upload as a file"))
-                        .on_hover_text("Send a link to the text as a file, with the service in Settings → File sharing").clicked();
-                }
+                upload = ui.add_enabled(!sharing && !uploading, egui::Button::new("Upload as a file"))
+                    .on_hover_text("Send a link to the text as a file, with the service in Settings → File sharing").clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
@@ -209,11 +178,9 @@ impl WeeChatApp {
                 sent: 0, next_at: Instant::now(), paced,
             });
         } else if join {
-            let injected = paste.service == ShareService::Injected;
-            if injected && self.buffer_by_id(&paste.buffer_id).is_some() { self.select_buffer(paste.buffer_id.clone()); }
             if !self.input_text.is_empty() && !self.input_text.ends_with(' ') { self.input_text.push(' '); }
             let text = paste.lines.join(" ");
-            self.input_text.push_str(&if injected && self.input_text.is_empty() { as_message(&text) } else { text });
+            self.input_text.push_str(&text);
             self.focus_input = true;
             crate::ui::input::set_cursor(ctx, crate::ui::input::input_id(), self.input_text.chars().count());
         } else if upload { self.upload_paste(paste.buffer_id, &paste.text); }
@@ -241,28 +208,20 @@ impl WeeChatApp {
             return;
         }
         if !self.can_share_to(&buffer_id) { return; }
-        let future: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Shared, String>> + Send>> = match paste.service {
-            ShareService::Injected => {
-                let Some((client, _)) = self.client_for_buffer(&buffer_id).filter(|(c, _)| c.supports_paste_upload()) else { return };
-                let upload = client.create_paste(paste.text.clone());
-                Box::pin(async move { upload.await.map(|url| Shared { url, delete_url: None }) })
-            }
-            ShareService::PrivateBin => {
-                let options = crate::ui::privatebin::Options {
-                    server: self.privatebin_server.clone(),
-                    expire: self.privatebin_expire.clone(),
-                    burn_after_reading: self.privatebin_burn,
-                };
-                let text = paste.text.clone();
-                Box::pin(async move {
-                    crate::ui::privatebin::create(&options, text).await
-                        .map(|made| Shared { url: made.url, delete_url: Some(made.delete_url) })
-                })
-            }
+        let options = crate::ui::privatebin::Options {
+            server: self.privatebin_server.clone(),
+            expire: self.privatebin_expire.clone(),
+            burn_after_reading: self.privatebin_burn,
         };
+        let text = paste.text.clone();
         let (tx, receiver) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
-        let task = tokio::spawn(async move { let _ = tx.send(future.await); ctx.request_repaint(); });
+        let task = tokio::spawn(async move {
+            let result = crate::ui::privatebin::create(&options, text).await
+                .map(|made| Shared { url: made.url, delete_url: Some(made.delete_url) });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
         self.paste_share_upload = Some(PasteShareUpload { receiver, abort: task.abort_handle() });
         if let Some(paste) = &mut self.pending_paste { paste.error = None; }
     }
@@ -387,18 +346,12 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = started.send(());
             std::future::pending::<()>().await;
-            let _ = tx.send(Ok(Shared { url: "https://injected-irc.com/paste?id=never-posted".into(), delete_url: None }));
+            let _ = tx.send(Ok(Shared { url: "https://paste.example/?never-posted".into(), delete_url: None }));
         });
         let upload = PasteShareUpload { receiver, abort: task.abort_handle() };
         ready.await.unwrap();
         drop(upload);
         assert!(task.await.unwrap_err().is_cancelled());
-    }
-
-    #[test]
-    fn native_preview_keeps_code_indentation_blank_lines_and_literal_commands() {
-        assert_eq!(injected_lines("  code  \r\n\r\n/quit\n"), ["  code  ", "", "/quit"]);
-        assert_eq!(as_message(&injected_lines("/quit\n")[0]), "//quit");
     }
 
     #[test]

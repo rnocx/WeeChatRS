@@ -1016,7 +1016,6 @@ pub struct WeeChatApp {
     pub(crate) selected_conn_log: Option<String>,
     pub(crate) editing_profile: ConnectionProfile,
     pub(crate) editing_password: String,
-    pub(crate) injected_import: crate::relay::injected::login::ImportState,
     pub(crate) editing_ssh_password: String,
     /// Why the connection being edited couldn't be saved.
     pub(crate) profile_save_error: Option<String>,
@@ -1388,7 +1387,6 @@ impl WeeChatApp {
             selected_conn_log: None,
             editing_profile: ConnectionProfile::default(),
             editing_password: String::new(),
-            injected_import: Default::default(),
             editing_ssh_password: String::new(),
             profile_save_error: None,
             editing_profile_idx: None,

@@ -14,7 +14,7 @@ set -euo pipefail
 #   MSIX_PUBLISHER_NAME  Package/Properties/PublisherDisplayName
 # Without them, test values are used, which the Store won't accept.
 #
-# Takes weechat-rs.exe and WebView2Loader.dll from build-windows.sh's zip (and runs it
+# Takes weechat-rs.exe from build-windows.sh's zip (and runs it
 # if the zip isn't there), and packs with makemsix in a container from
 # docker/Dockerfile.msix (Docker or Podman).
 
@@ -56,7 +56,7 @@ STAGE="${OUT_DIR}/stage"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}/Assets"
 unzip -q -o "${ZIP}" -d "${STAGE}"
-for f in weechat-rs.exe WebView2Loader.dll; do
+for f in weechat-rs.exe; do
     [ -f "${STAGE}/${f}" ] || { echo "ERROR: ${f} not in ${ZIP}"; exit 1; }
 done
 # The Store wants a four-part version whose last part is 0, without a pre-release
