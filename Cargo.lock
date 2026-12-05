@@ -5552,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "weechat-rs"
-version = "0.9.6"
+version = "0.9.7-rc1"
 dependencies = [
  "aes-gcm",
  "base64",
