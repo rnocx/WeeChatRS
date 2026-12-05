@@ -110,6 +110,7 @@ The details of both, from soju's read markers and search to ZNC's playback modul
 - **Pasting several lines** asks first: share them as a paste and send only its link, send them as messages (spaced out after the first few, so the server doesn't disconnect you for flooding), join them into one line, or upload them as a file. Pastes go to a PrivateBin server of your choice (Settings → File sharing), anonymously and encrypted on your computer, so the server can't read them. `/paste <text>` opens the same choice.
 - **Aliases**: your own commands, such as `/alias ns /msg NickServ`, with `$1`, `$1-`, `$*`, `$nick` and `$channel`. Also in Settings → Chat. For IRC, soju, ZNC and Injected, since WeeChat has its own `/alias`.
 - **Spell check**: misspelled words are underlined in the input line, in one or more languages, with the system's Hunspell dictionaries or ones downloaded from Settings → Chat.
+- **Update notice**: when a new release is out on GitHub, a button in the toolbar says so and shows what's new. The app asks GitHub once a day, and GitHub sees only your IP address and which version you run. Turn it off in Settings → General. Flatpak and Microsoft Store builds leave updates to the store.
 - **`/fset`**: WeeChat's options as a table, with the default and inherited values, ranges and descriptions, switches for booleans, menus for enums, and filters. Your own fset format is put back when you leave it.
 
 ### Commands

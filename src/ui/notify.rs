@@ -37,6 +37,14 @@ pub fn init() {
     backend::init();
 }
 
+/// Installed from an MSIX package (the Microsoft Store). Always false elsewhere.
+pub fn is_packaged() -> bool {
+    #[cfg(target_os = "windows")]
+    return backend::is_packaged();
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
 #[cfg(target_os = "linux")]
 mod backend {
     use super::Notification;
@@ -294,6 +302,10 @@ mod backend {
         if packaged_app_id().is_none() {
             register_app_id();
         }
+    }
+
+    pub fn is_packaged() -> bool {
+        packaged_app_id().is_some()
     }
 
     /// Installed from an MSIX package (the Microsoft Store), Windows knows the app by

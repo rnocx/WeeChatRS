@@ -791,6 +791,17 @@ pub struct AppSettings {
     /// On a WeeChat relay: WeeChat switches to the buffer opened here.
     #[serde(default)]
     pub follow_weechat: bool,
+    /// Look for a newer release on GitHub at startup and then daily.
+    #[serde(default = "default_true")]
+    pub update_check: bool,
+    /// Show the update button in the toolbar when there is one.
+    #[serde(default = "default_true")]
+    pub update_toolbar_button: bool,
+    #[serde(default)]
+    pub update_prereleases: bool,
+    /// The version the user chose to skip.
+    #[serde(default)]
+    pub update_skipped: Option<String>,
     pub show_server_headers: bool,
     pub show_inline_images: bool,
     pub show_link_previews: bool,
@@ -952,6 +963,10 @@ impl Default for AppSettings {
             send_typing: false,
             sync_read_weechat: true,
             follow_weechat: false,
+            update_check: true,
+            update_toolbar_button: true,
+            update_prereleases: false,
+            update_skipped: None,
             show_server_headers: true,
             show_inline_images: true,
             show_link_previews: true,
@@ -1064,6 +1079,18 @@ pub struct WeeChatApp {
     pub(crate) send_typing: bool,
     pub(crate) sync_read_weechat: bool,
     pub(crate) follow_weechat: bool,
+    // The check for a newer release: settings, what the last check found, when the next
+    // one is due, and the channel its result comes back on.
+    pub(crate) update_check: bool,
+    pub(crate) update_toolbar_button: bool,
+    pub(crate) update_prereleases: bool,
+    pub(crate) update_skipped: Option<String>,
+    pub(crate) update_state: crate::ui::update_check::UpdateState,
+    pub(crate) update_checked_at: Option<std::time::Instant>,
+    pub(crate) update_next_check: Option<std::time::Instant>,
+    pub(crate) update_popup_open: bool,
+    pub(crate) update_tx: mpsc::UnboundedSender<crate::ui::update_check::UpdateEvent>,
+    pub(crate) update_rx: mpsc::UnboundedReceiver<crate::ui::update_check::UpdateEvent>,
     /// When WeeChat is next told the open buffer was read, and when it last was.
     pub(crate) read_sync_due: Option<std::time::Instant>,
     pub(crate) read_synced_at: Option<std::time::Instant>,
@@ -1334,6 +1361,7 @@ impl WeeChatApp {
         let (preview_tx, preview_rx) = mpsc::unbounded_channel();
         let (np_tx, np_rx) = mpsc::unbounded_channel::<Result<(String, String), String>>();
         let (spell_tx, spell_rx) = mpsc::unbounded_channel::<SpellEvent>();
+        let (update_tx, update_rx) = mpsc::unbounded_channel::<crate::ui::update_check::UpdateEvent>();
         let (sysinfo_tx, sysinfo_rx) = mpsc::unbounded_channel::<(String, String)>();
         let (file_share_tx, file_share_rx) = mpsc::unbounded_channel::<Result<(String, String), String>>();
 
@@ -1428,6 +1456,16 @@ impl WeeChatApp {
             send_typing: settings.send_typing,
             sync_read_weechat: settings.sync_read_weechat,
             follow_weechat: settings.follow_weechat,
+            update_check: settings.update_check,
+            update_toolbar_button: settings.update_toolbar_button,
+            update_prereleases: settings.update_prereleases,
+            update_skipped: settings.update_skipped,
+            update_state: Default::default(),
+            update_checked_at: None,
+            update_next_check: None,
+            update_popup_open: false,
+            update_tx,
+            update_rx,
             read_sync_due: None,
             read_synced_at: None,
             weechat_hotlist: HashSet::new(),
@@ -2213,6 +2251,10 @@ impl eframe::App for WeeChatApp {
             send_typing: self.send_typing,
             sync_read_weechat: self.sync_read_weechat,
             follow_weechat: self.follow_weechat,
+            update_check: self.update_check,
+            update_toolbar_button: self.update_toolbar_button,
+            update_prereleases: self.update_prereleases,
+            update_skipped: self.update_skipped.clone(),
             show_server_headers: self.show_server_headers,
             show_inline_images: self.show_inline_images,
             show_link_previews: self.show_link_previews,
@@ -2381,6 +2423,8 @@ impl eframe::App for WeeChatApp {
             }
             ctx.request_repaint();
         }
+
+        self.poll_updates(ctx);
 
         // /np drain: send the formatted now-playing message, or show why there is none.
         while let Ok(result) = self.np_rx.try_recv() {
@@ -2620,6 +2664,8 @@ impl eframe::App for WeeChatApp {
         let mut pending_oper_mark: Option<(String, bool)> = None;
         let mut pending_load_more: Option<(String, usize)> = None;
 
+        let mut update_anchor: Option<Rect> = None;
+
         #[cfg(target_os = "macos")]
         self.draw_macos_titlebar(root_ui, surface_color, text_secondary, border_color);
 
@@ -2710,6 +2756,9 @@ impl eframe::App for WeeChatApp {
                                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                                 }
                             }
+                        }
+                        if let Some(rect) = self.update_pill(ui) {
+                            update_anchor = Some(rect);
                         }
                     });
                 });
@@ -4446,6 +4495,7 @@ impl eframe::App for WeeChatApp {
         let focused = ctx.input(|i| i.focused);
         self.read_sync_tick(ctx, focused);
         self.pending_echoes.expire(std::time::Instant::now(), crate::ui::pending::PENDING_TTL);
+        self.update_popup(ctx, update_anchor);
         self.show_settings_window(ctx, accent_color, is_light);
         self.show_connections_window(ctx, accent_color, is_light);
 

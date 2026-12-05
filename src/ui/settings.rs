@@ -95,6 +95,20 @@ fn centered_over_main(ctx: &egui::Context, size: [f32; 2]) -> egui::Pos2 {
     (main.center() - egui::vec2(size[0], size[1]) / 2.0).max(main.min)
 }
 
+use crate::ui::update_check::UPDATE_GREEN;
+
+/// "3 minutes ago", for how long ago a check ran.
+fn ago(elapsed: std::time::Duration) -> String {
+    let minutes = elapsed.as_secs() / 60;
+    match minutes {
+        0 => "just now".to_string(),
+        1 => "1 minute ago".to_string(),
+        2..=59 => format!("{minutes} minutes ago"),
+        60..=119 => "1 hour ago".to_string(),
+        _ => format!("{} hours ago", minutes / 60),
+    }
+}
+
 fn section_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(14.0);
     ui.label(RichText::new(text).strong());
@@ -288,6 +302,10 @@ impl WeeChatApp {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(11.0).color(p.accent.linear_multiply(0.7)));
+                    if let Some(release) = self.available_update() {
+                        let green = UPDATE_GREEN;
+                        ui.label(RichText::new(format!("{} out", release.version)).size(10.0).color(green).background_color(green.linear_multiply(0.15)));
+                    }
                 });
                 ui.add_space(14.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -313,7 +331,7 @@ impl WeeChatApp {
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     match self.settings_section {
-                        SettingsSection::General => self.general_section(ui),
+                        SettingsSection::General => self.general_section(ui, p),
                         SettingsSection::Chat => self.chat_section(ui),
                         SettingsSection::Appearance => self.appearance_section(ui, p),
                         SettingsSection::Theme => self.theme_section(ui, p),
@@ -328,7 +346,7 @@ impl WeeChatApp {
             });
     }
 
-    fn general_section(&mut self, ui: &mut egui::Ui) {
+    fn general_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         section_heading(ui, "Connections");
         ui.checkbox(&mut self.auto_reconnect, "Auto-reconnect when a connection drops");
         ui.checkbox(&mut self.show_lag, "Show lag in the toolbar");
@@ -353,6 +371,83 @@ impl WeeChatApp {
                 title: "WeeChatRS".to_string(),
                 body: "Notifications are working.".to_string(),
             });
+        }
+
+        if !crate::ui::update_check::updates_managed_elsewhere() {
+            self.updates_section(ui, p);
+        }
+    }
+
+    fn updates_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        use crate::ui::update_check::UpdateState;
+        section_heading(ui, "Updates");
+        let ctx = ui.ctx().clone();
+        let checking = matches!(self.update_state, UpdateState::Checking);
+        let current = env!("CARGO_PKG_VERSION");
+        let mut check_now = false;
+        let mut skip: Option<String> = None;
+        Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let weak = ui.visuals().weak_text_color();
+                let checked = self.update_checked_at.map(|at| format!("Last checked {}", ago(at.elapsed())));
+                if !self.update_check {
+                    ui.label("Update checks are off");
+                } else if checking {
+                    ui.label("Checking GitHub for a new version");
+                    ui.add_enabled(false, egui::Button::new("Check now"));
+                } else {
+                    match &self.update_state {
+                        UpdateState::Available(release) => {
+                            ui.label(RichText::new(format!("{} is available", release.version)).strong().color(UPDATE_GREEN));
+                            ui.label(RichText::new(format!("You have {current}")).small().color(weak));
+                            ui.horizontal(|ui| {
+                                if ui.button("Open release page").clicked() {
+                                    release.open(&ctx);
+                                }
+                                if self.update_skipped.as_deref() == Some(release.version.as_str()) {
+                                    ui.label(RichText::new("Skipped").small().color(weak));
+                                } else if ui.button("Skip this version").clicked() {
+                                    skip = Some(release.version.clone());
+                                }
+                            });
+                        }
+                        UpdateState::Failed(reason) => {
+                            ui.label(RichText::new("Couldn't reach GitHub").strong().color(p.danger));
+                            ui.label(RichText::new(reason).small().color(weak));
+                            if ui.button("Try again").clicked() {
+                                check_now = true;
+                            }
+                        }
+                        UpdateState::UpToDate => {
+                            ui.label(format!("You have the latest version, {current}"));
+                            if let Some(checked) = checked {
+                                ui.label(RichText::new(checked).small().color(weak));
+                            }
+                            check_now = ui.button("Check now").clicked();
+                        }
+                        UpdateState::Idle | UpdateState::Checking => {
+                            ui.label(format!("You have {current}"));
+                            check_now = ui.button("Check now").clicked();
+                        }
+                    }
+                }
+            });
+        if check_now {
+            self.start_update_check(&ctx);
+        }
+        if let Some(version) = skip {
+            self.skip_update(&version);
+        }
+        ui.add_space(4.0);
+        if ui.checkbox(&mut self.update_check, "Check for updates on GitHub").changed() && self.update_check {
+            self.update_next_check = Some(std::time::Instant::now());
+        }
+        hint(ui, "Shortly after startup and then once a day. GitHub sees your IP address and which version you run, nothing else.");
+        ui.checkbox(&mut self.update_toolbar_button, "Show the update button in the toolbar");
+        if ui.checkbox(&mut self.update_prereleases, "Include pre-releases").changed() {
+            self.update_next_check = Some(std::time::Instant::now());
         }
     }
 
