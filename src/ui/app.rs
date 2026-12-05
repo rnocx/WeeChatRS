@@ -3917,8 +3917,12 @@ impl eframe::App for WeeChatApp {
                                 // away moves every line above it, so it waits for the next new
                                 // line, which moves them anyway.
                                 let newest_id = messages.back().map(|l| l.id.clone());
-                                let timed_out = self.selected_view_since
-                                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+                                // Read the clock once per frame. With two reads the 30 s mark
+                                // could pass in between, and the repaint timer below would
+                                // subtract a larger elapsed time than the timeout check saw.
+                                let view_elapsed = self.selected_view_since
+                                    .map_or(std::time::Duration::from_secs(99), |t| t.elapsed());
+                                let timed_out = view_elapsed >= std::time::Duration::from_secs(30);
                                 let divider_expired = if timed_out {
                                     *self.divider_held.get_or_insert_with(|| newest_id.clone()) != newest_id
                                 } else {
@@ -3938,9 +3942,7 @@ impl eframe::App for WeeChatApp {
                                         lid > vid
                                     }).unwrap_or(false);
                                     if !marker_shown && past_visit_marker && !divider_expired {
-                                        let elapsed = self.selected_view_since
-                                            .map(|t| t.elapsed())
-                                            .unwrap_or(std::time::Duration::from_secs(99));
+                                        let elapsed = view_elapsed;
                                         // Orange when the divider first appears, red once it has
                                         // been in view for a moment.
                                         let fresh = elapsed < std::time::Duration::from_secs(2);
@@ -3950,9 +3952,9 @@ impl eframe::App for WeeChatApp {
                                             Color32::from_rgb(200, 50, 50)
                                         };
                                         if fresh {
-                                            ctx.request_repaint_after(std::time::Duration::from_secs(2) - elapsed);
+                                            ctx.request_repaint_after(std::time::Duration::from_secs(2).saturating_sub(elapsed));
                                         } else if !timed_out {
-                                            ctx.request_repaint_after(std::time::Duration::from_secs(30) - elapsed);
+                                            ctx.request_repaint_after(std::time::Duration::from_secs(30).saturating_sub(elapsed));
                                         }
                                         ui.add_space(self.sp(8.0));
                                         let font = FontId::proportional(10.0);
