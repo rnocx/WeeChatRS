@@ -558,7 +558,7 @@ impl WeeChatApp {
         }
 
         if let Some(restore) = self.fset_state.pending_restore.take() {
-            if !self.send_fset_commands(&restore.conn, &restore.buffer_id, &restore.saved.restore_commands()) {
+            if !self.send_conn_commands(&restore.conn, &restore.buffer_id, &restore.saved.restore_commands()) {
                 // Not connected: try again once it is.
                 self.fset_state.pending_restore = Some(restore);
             }
@@ -600,9 +600,18 @@ impl WeeChatApp {
         }
     }
 
-    /// Send commands on `conn`, through `buffer_id` if it still exists or any other
-    /// buffer of the connection. False when the connection isn't up.
-    fn send_fset_commands(&self, conn: &str, buffer_id: &str, commands: &[std::string::String]) -> bool {
+    /// Put the user's format back right away, as the app quits. True if anything was sent.
+    pub(crate) fn restore_fset_now(&mut self) -> bool {
+        let restore = match std::mem::take(&mut self.fset_state.session) {
+            FsetSession::Active { buffer_id, conn, saved, .. } => Some(PendingRestore { conn, buffer_id, saved }),
+            FsetSession::Idle => self.fset_state.pending_restore.take(),
+        };
+        restore.is_some_and(|r| self.send_conn_commands(&r.conn, &r.buffer_id, &r.saved.restore_commands()))
+    }
+
+    /// Send commands on `conn`, through `buffer_id` if it still exists or else the
+    /// connection's core buffer. False when the connection isn't up.
+    pub(crate) fn send_conn_commands(&self, conn: &str, buffer_id: &str, commands: &[std::string::String]) -> bool {
         let Some(handle) = self.connections.iter().find(|c| c.prefix == conn) else { return true };
         if !handle.client.is_connected() {
             return false;

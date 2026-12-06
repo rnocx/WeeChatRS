@@ -3,6 +3,7 @@ pub mod ansi;
 pub mod theme;
 pub mod keybinds;
 pub mod fset;
+pub mod scripts;
 pub(crate) mod wallpaper;
 pub(crate) mod ignore;
 pub(crate) mod pending;

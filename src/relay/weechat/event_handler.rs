@@ -475,14 +475,18 @@ impl WeeChatApp {
     }
 
     pub(crate) fn process_response(&mut self, conn_prefix: &str, resp: WeeChatResponse) {
-        // The fset panel re-parses its buffer only when something touched it.
+        // The fset and script panels parse their buffer again only when something touched it.
         let touched_raw_id = resp.buffer_id.map(|i| i.to_string()).or_else(|| {
             resp.request_id.as_deref().and_then(|id| id.strip_prefix("_buffer_lines:")).map(str::to_string)
         });
         if let Some(raw_id) = touched_raw_id {
             let full_id = format!("{}/{}", conn_prefix, raw_id);
-            if self.buffer_by_id(&full_id).is_some_and(|b| crate::ui::fset::is_fset_buffer(&b.full_name)) {
-                self.fset_state.revision = self.fset_state.revision.wrapping_add(1);
+            if let Some(b) = self.buffer_by_id(&full_id) {
+                if crate::ui::fset::is_fset_buffer(&b.full_name) {
+                    self.fset_state.revision = self.fset_state.revision.wrapping_add(1);
+                } else if crate::ui::scripts::is_script_buffer(&b.full_name) {
+                    self.script_state.revision = self.script_state.revision.wrapping_add(1);
+                }
             }
         }
 
@@ -1054,7 +1058,7 @@ impl WeeChatApp {
                     if self.selected_buffer_id.as_deref() == Some(&buffer_id) {
                         continue;
                     }
-                    if self.buffers.iter().any(|b| b.id == buffer_id && (b.muted || crate::ui::fset::is_fset_buffer(&b.full_name))) {
+                    if self.buffers.iter().any(|b| b.id == buffer_id && (b.muted || crate::ui::fset::is_fset_buffer(&b.full_name) || crate::ui::scripts::is_script_buffer(&b.full_name))) {
                         continue;
                     }
                     if self.cleared_buffer_ids.contains(&buffer_id) {
@@ -1402,8 +1406,9 @@ impl WeeChatApp {
 
                             if is_selected {
                                 buffer.last_read_id = Some(line.id.clone());
-                            } else if crate::ui::fset::is_fset_buffer(&buffer.full_name) {
-                                // fset redraws itself, a line per option: nothing to read.
+                            } else if crate::ui::fset::is_fset_buffer(&buffer.full_name) || crate::ui::scripts::is_script_buffer(&buffer.full_name) {
+                                // fset and the script manager redraw themselves a line at a time,
+                                // so there's nothing to read.
                             } else if displayed && !buffer.muted && !is_notify_none && !is_self_msg
                                 && (buffer.notify != NotifyLevel::Mentions || is_highlight || notify_level == 3)
                             {

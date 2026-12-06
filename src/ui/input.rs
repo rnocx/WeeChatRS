@@ -488,6 +488,8 @@ impl WeeChatApp {
                     Some(id) => self.select_buffer(id),
                     None => self.pending_buffer_switch = Some("fset.fset".to_string()),
                 }
+            } else if opens_scripts(&msg) && self.client_for_buffer(&buffer_id).is_some_and(|(c, _)| c.supports_completion()) {
+                self.opened_script_manager(&buffer_id);
             }
         }
 
@@ -530,6 +532,11 @@ fn opens_fset(command: &str) -> bool {
         Some("/set") => words.count() <= 1,
         _ => false,
     }
+}
+
+/// `/script` alone opens WeeChat's script manager. With arguments it acts on scripts.
+fn opens_scripts(command: &str) -> bool {
+    command.trim() == "/script"
 }
 
 /// Commands this client handles itself (see `send_current_message`).

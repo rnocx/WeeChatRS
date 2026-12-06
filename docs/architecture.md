@@ -34,6 +34,7 @@ src/
     keybinds.rs              — rebindable shortcuts: actions, storage, dispatch
     quick_switcher.rs        — ⌘/Ctrl+P fuzzy buffer switcher
     fset.rs                  — /fset shown as a settings table
+    scripts.rs               — /script shown as a script manager table
     server_search.rs         — soju server-side search results view
     znc.rs                   — ZNC networks panel and per-device read markers
     notify.rs                — desktop notifications (macOS, Windows, Linux)

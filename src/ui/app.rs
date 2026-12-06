@@ -1328,6 +1328,7 @@ pub struct WeeChatApp {
 
     // fset buffer panel state (search filter + inline edit)
     pub(crate) fset_state: crate::ui::fset::FsetState,
+    pub(crate) script_state: crate::ui::scripts::ScriptState,
     /// The topic being edited, while its dialog is open.
     pub(crate) topic_editor: Option<crate::ui::topic_editor::TopicEditor>,
     /// A WeeChat relay asking for a TOTP code, while its dialog is open.
@@ -1600,6 +1601,7 @@ impl WeeChatApp {
             system_light: cc.egui_ctx.system_theme() == Some(egui::Theme::Light),
             editing_light_theme: None,
             fset_state: crate::ui::fset::FsetState::default(),
+            script_state: crate::ui::scripts::ScriptState::default(),
             topic_editor: None,
             totp_prompt: None,
             totp_raise: false,
@@ -1834,13 +1836,14 @@ impl WeeChatApp {
             }
             let fetch_nicks = buffer.has_nicklist;
             let is_list = buffer.kind == crate::ui::channel_list::KIND;
-            // fset has a line per option, often thousands. On WeeChat the fset session
-            // fetches them once the panel's format is in place.
-            let is_fset = crate::ui::fset::is_fset_buffer(&buffer.full_name);
-            let lines = if is_fset { MAX_STORED_LINES } else { INITIAL_LINES };
+            // fset has a line per option, often thousands, and the script manager a line
+            // per script. On WeeChat their panels fetch them once their format is in place.
+            let is_panel = crate::ui::fset::is_fset_buffer(&buffer.full_name)
+                || crate::ui::scripts::is_script_buffer(&buffer.full_name);
+            let lines = if is_panel { MAX_STORED_LINES } else { INITIAL_LINES };
             if let Some((client, raw_id)) = self.client_for_buffer(&id).filter(|_| !is_list) {
                 client.refresh_buffer(&raw_id);
-                if !(is_fset && client.supports_completion()) {
+                if !(is_panel && client.supports_completion()) {
                     client.fetch_lines(&raw_id, lines);
                 }
                 if fetch_nicks {
@@ -2218,6 +2221,18 @@ impl WeeChatApp {
 }
 
 impl eframe::App for WeeChatApp {
+    /// Runs on every way out, including the menu's Quit and Cmd+Q, which never show a
+    /// frame with the close request. Puts fset's and the script manager's format back.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let fset = self.restore_fset_now();
+        let scripts = self.restore_script_columns_now();
+        if fset || scripts {
+            // The commands go out on the connection tasks, so give them a moment to
+            // send before the process ends.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if let Some(id) = self.selected_buffer_id.clone() {
             self.record_local_read(&id);
@@ -3262,12 +3277,14 @@ impl eframe::App for WeeChatApp {
         }
 
         self.update_fset_session(ctx);
+        self.update_script_session(ctx);
 
         let current_buffer_id = self.selected_buffer_id.clone();
         let current_buf = current_buffer_id.as_ref().and_then(|id| self.buffer_by_id(id));
         let current_buffer_nicks = current_buf.map(|b| std::sync::Arc::clone(&b.nicks));
         let current_buffer_full_name = current_buf.map(|b| b.full_name.clone());
         let is_fset_buffer = current_buffer_full_name.as_deref().is_some_and(crate::ui::fset::is_fset_buffer);
+        let is_script_panel = self.shows_script_panel();
         let current_buffer_messages = current_buf.map(|b| std::sync::Arc::clone(&b.messages));
         let _current_buffer_last_read_id = current_buf.and_then(|b| b.last_read_id.clone());
         let current_buffer_visit_marker_id = current_buf.and_then(|b| b.visit_start_marker_id.clone());
@@ -3473,8 +3490,10 @@ impl eframe::App for WeeChatApp {
             self.nicklist_width = nicks_resp.response.rect.width();
         }
 
-        // fset has its own controls and highmon is read-only: no input bar there.
+        // fset and the script manager have their own controls, and highmon is
+        // read-only. None of them gets an input bar.
         let shows_input = !is_fset_buffer
+            && !is_script_panel
             && !self.mentions_selected()
             && current_buffer_kind != crate::ui::channel_list::KIND
             && !current_buffer_full_name.as_deref().is_some_and(is_highmon_buffer);
@@ -3811,7 +3830,7 @@ impl eframe::App for WeeChatApp {
                     // Lines the filters hide, or show because the buffer says so.
                     let filtered_count = current_buffer_messages.as_ref().map_or(0, |m| m.iter().filter(|l| !l.displayed).count());
                     let showing_filtered = current_buffer_id.as_deref().is_some_and(|id| self.shows_filtered(id));
-                    if self.show_titlebar && !is_fset_buffer && (!current_buffer_topic.is_empty() || !current_buffer_modes.is_empty() || filtered_count > 0) {
+                    if self.show_titlebar && !is_fset_buffer && !is_script_panel && (!current_buffer_topic.is_empty() || !current_buffer_modes.is_empty() || filtered_count > 0) {
                         // One line's height and a hairline under it: no box, no separator gap.
                         let topic_frame = Frame::NONE
                             .fill(surface_color.linear_multiply(0.3))
@@ -3892,6 +3911,16 @@ impl eframe::App for WeeChatApp {
                                 &colors,
                             );
                             self.apply_fset_actions(buf_id, actions);
+                        }
+                    } else if is_script_panel {
+                        if let Some(buf_id) = &current_buffer_id {
+                            let colors = crate::ui::fset::FsetColors {
+                                text: text_primary,
+                                muted: text_muted,
+                                accent: accent_color,
+                                border: border_color,
+                            };
+                            self.draw_script_panel(ui, buf_id, &colors);
                         }
                     } else if self.server_search.is_some() {
                         self.draw_server_search(ui, &render_theme, accent_color, text_muted);
@@ -4491,6 +4520,7 @@ impl eframe::App for WeeChatApp {
         self.show_paste_dialog(ctx, accent_color, text_muted);
         self.show_topic_editor(ctx);
         self.show_totp_prompt(ctx);
+        self.show_script_downloads_prompt(ctx);
         self.update_typing(ctx);
         let focused = ctx.input(|i| i.focused);
         self.read_sync_tick(ctx, focused);

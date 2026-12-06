@@ -18,6 +18,7 @@
 - **Themes**: a hand-picked set bundled (Darkweb, Catppuccin, Dracula, Gruvbox, Nord, TokyoNight and more), any Ghostty theme of your own, or colours taken from your wallpaper. Pick a dark and a light theme to follow the system's appearance.
 - **Inline images and link previews**, file sharing with `/share`, and `/np` for what's playing.
 - **WeeChat's options as a real settings table** with `/fset`.
+- **WeeChat's script manager as a table** with `/script`.
 - **Native on macOS, Linux and Windows**, with desktop notifications and an SSH tunnel built in.
 
 ## Install
@@ -112,6 +113,7 @@ The details of both, from soju's read markers and search to ZNC's playback modul
 - **Spell check**: misspelled words are underlined in the input line, in one or more languages, with the system's Hunspell dictionaries or ones downloaded from Settings → Chat.
 - **Update notice**: when a new release is out on GitHub, a button in the toolbar says so and shows what's new. The app asks GitHub once a day, and GitHub sees only your IP address and which version you run. Turn it off in Settings → General. Flatpak and Microsoft Store builds leave updates to the store.
 - **`/fset`**: WeeChat's options as a table, with the default and inherited values, ranges and descriptions, switches for booleans, menus for enums, and filters. Your own fset format is put back when you leave it.
+- **`/script`**: WeeChat's script manager as a table. Filter by name, tag or author, narrow it to installed, loaded, popular or outdated scripts, and load, unload, reload, hold, install, update or remove them from the details pane. Installing, updating and removing ask first. When WeeChat's script downloads are off (they are out of the box), you're asked whether to turn them on. Your own `script.look.columns` is put back when you leave.
 
 ### Commands
 - **`/share [path]`** uploads a file and posts the link. Without a path it opens a file picker, and dropping a file on the window or clicking the paperclip does the same. Uses Jirafeau, your own server or the default one, or Litterbox, with a progress bar and Cancel.
