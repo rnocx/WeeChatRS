@@ -64,6 +64,10 @@ pub struct WeeChatConfig {
     pub totp: Option<String>,
 }
 
+/// WeeChat takes a frame with an empty payload for a pong and never answers it,
+/// so the pings carry a few bytes.
+const PING_PAYLOAD: &[u8] = b"wrs";
+
 /// What a refused WebSocket upgrade says about TOTP: Some(false) when the relay
 /// wants a code we didn't send, Some(true) when it refused the one we sent.
 /// WeeChat answers 401 with `{"error":"Missing TOTP"}` or `{"error":"Invalid TOTP"}`.
@@ -408,7 +412,7 @@ impl BackendClient for WeeChatClient {
                                 }
                                 _ = lag_check.tick(), if lag_ping.is_none() => {
                                     let now = std::time::Instant::now();
-                                    if let Err(e) = ws_tx.send(Message::Ping(Vec::new())).await {
+                                    if let Err(e) = ws_tx.send(Message::Ping(PING_PAYLOAD.to_vec())).await {
                                         send!(BackendEvent::Error(format!("Send error: {}", e)));
                                         break;
                                     }
@@ -449,7 +453,7 @@ impl BackendClient for WeeChatClient {
                                     // A quiet relay sends nothing; its pong keeps a live
                                     // connection from looking dead above.
                                     if last_received.elapsed() >= Duration::from_secs(55) {
-                                        if let Err(e) = ws_tx.send(Message::Ping(Vec::new())).await {
+                                        if let Err(e) = ws_tx.send(Message::Ping(PING_PAYLOAD.to_vec())).await {
                                             send!(BackendEvent::Error(format!("Send error: {}", e)));
                                             break;
                                         }
