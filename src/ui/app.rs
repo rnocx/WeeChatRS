@@ -1107,6 +1107,8 @@ pub struct WeeChatApp {
     pub(crate) typing_submitted: bool,
     /// Sent messages shown before the WeeChat relay echoes them.
     pub(crate) pending_echoes: crate::ui::pending::PendingEchoes,
+    /// WeeChat lines that arrived before their buffer was listed, by full buffer id.
+    pub(crate) pending_weechat_lines: HashMap<String, Vec<serde_json::Value>>,
     pub(crate) show_server_headers: bool,
     pub(crate) show_inline_images: bool,
     pub(crate) show_link_previews: bool,
@@ -1477,6 +1479,7 @@ impl WeeChatApp {
             typing_edit: std::time::Instant::now(),
             typing_submitted: false,
             pending_echoes: Default::default(),
+            pending_weechat_lines: Default::default(),
             show_server_headers: settings.show_server_headers,
             show_inline_images: settings.show_inline_images,
             show_link_previews: settings.show_link_previews,

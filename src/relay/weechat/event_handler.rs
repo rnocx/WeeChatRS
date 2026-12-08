@@ -1,6 +1,6 @@
 use crate::relay::backend::BackendEvent;
 use crate::relay::models::*;
-use crate::ui::app::{WeeChatApp, MAX_STORED_LINES};
+use crate::ui::app::{WeeChatApp, INITIAL_LINES, MAX_STORED_LINES};
 use chrono::{Utc, DateTime, Local};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -54,6 +54,7 @@ impl WeeChatApp {
                 self.rebuild_buffer_idx();
                 // Clear suppression set so the fresh hotlist can apply unread counts correctly
                 self.cleared_buffer_ids.retain(|id| !id.starts_with(&pfx));
+                self.pending_weechat_lines.retain(|id, _| !id.starts_with(&pfx));
                 // Fetch buffer list and sync subscriptions on connected connection
                 let conn_prefix_owned = conn_prefix.to_string();
                 if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix_owned) {
@@ -94,6 +95,7 @@ impl WeeChatApp {
                 }
                 // Remove buffers for this connection
                 let pfx = format!("{}/", conn_prefix);
+                self.pending_weechat_lines.retain(|id, _| !id.starts_with(&pfx));
                 self.buffers.retain(|b| !b.id.starts_with(&pfx));
                 self.rebuild_buffer_idx();
                 if let Some(sel) = &self.selected_buffer_id {
@@ -548,14 +550,13 @@ impl WeeChatApp {
                         }
                     }
                 }
+                // The body is the buffer, with its new title.
                 "buffer_title_changed" => {
                     if let Some(raw_id) = resp.buffer_id.map(|i| i.to_string()) {
                         let title = resp.body.as_ref().and_then(|b| b.get("title")).and_then(|v| v.as_str()).unwrap_or("");
                         self.weechat_list_title(&format!("{}/{}", conn_prefix, raw_id), title);
-                        if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix) {
-                            conn.client.refresh_buffer(&raw_id);
-                        }
                     }
+                    self.handle_buffer_event(conn_prefix, &resp);
                 }
                 // The body is the buffer, with its new modes.
                 "buffer_modes_changed" => {
@@ -609,6 +610,7 @@ impl WeeChatApp {
                         }
                     }
                 }
+                "quit" => self.log_conn_for(conn_prefix, "WeeChat quit"),
                 "upgrade" => {
                     self.log_conn_for(conn_prefix, "WeeChat is upgrading — waiting for reload…");
                 }
@@ -620,28 +622,25 @@ impl WeeChatApp {
                 }
                 "buffer_localvar_added" | "buffer_localvar_changed" | "buffer_localvar_removed"
                     if self.weechat_lag_only(conn_prefix, &resp) => {}
-                "buffer_opened" | "buffer_closed" | "buffer_renamed"
+                // Each of these carries the whole buffer, so only that buffer changes.
+                // WeeChat sends `buffer_moved` for every buffer it renumbers, so the
+                // order stays right when one is opened or moved.
+                "buffer_opened" | "buffer_renamed" | "buffer_moved"
+                | "buffer_merged" | "buffer_unmerged" | "buffer_type_changed"
                 | "buffer_localvar_added" | "buffer_localvar_changed"
-                | "buffer_localvar_removed" => {
-                    if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix) {
-                        conn.client.fetch_buffer_list();
-                    }
-                }
-                "buffer_hotlist_added" | "buffer_hotlist_updated" => {
-                    // New unread activity pushed while connected — remove from cleared set
-                    // so the real unread state is applied rather than being suppressed.
+                | "buffer_localvar_removed" => self.handle_buffer_event(conn_prefix, &resp),
+                "buffer_closed" => self.handle_buffer_closed(conn_prefix, &resp),
+                // Relay API 0.7.0 sends this when /filter changes in WeeChat. The lines
+                // we hold have stale `displayed` flags and are fetched again.
+                "buffer_lines_filtered" => {
                     if let Some(raw_id) = resp.buffer_id.map(|i| i.to_string()) {
                         let full_id = format!("{}/{}", conn_prefix, raw_id);
-                        self.cleared_buffer_ids.remove(&full_id);
-                    }
-                    self.handle_hotlist(conn_prefix, resp);
-                }
-                "buffer_hotlist_removed" => {
-                    if let Some(raw_id) = resp.buffer_id.map(|i| i.to_string()) {
-                        self.read_in_weechat(&format!("{}/{}", conn_prefix, raw_id));
-                    }
-                    if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix) {
-                        conn.client.fetch_hotlist();
+                        let loaded = self.buffer_by_id(&full_id).map_or(0, |b| b.messages.len());
+                        if loaded > 0 {
+                            if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix) {
+                                conn.client.fetch_lines(&raw_id, loaded.max(INITIAL_LINES));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -824,121 +823,168 @@ impl WeeChatApp {
 
     fn handle_buffer_list(&mut self, conn_prefix: &str, resp: WeeChatResponse) {
         let body = Self::body_as_vec(&resp);
-        let mut new_conn_buffers = Vec::new();
-        // Our nick per server, from the irc buffers' `nick` local variable.
-        let mut own_nicks: Vec<(String, String)> = Vec::new();
-        // Each IRC server's lag, from its server buffer's `lag` local variable.
-        let mut lags: Vec<(String, crate::relay::backend::Lag)> = Vec::new();
-        let now = std::time::Instant::now();
+        let mut status = BufferStatus::default();
+        let new_conn_buffers: Vec<Buffer> = body.iter()
+            .filter_map(|val| val.as_object())
+            .filter_map(|obj| self.parse_buffer_obj(conn_prefix, obj, &mut status))
+            .collect();
+        self.apply_buffer_status(conn_prefix, status);
+        self.apply_conn_buffers(conn_prefix, new_conn_buffers, true);
+    }
 
-        for val in body {
-            if let Some(obj) = val.as_object() {
-                let raw_id = obj.get("id").and_then(Self::parse_id);
-
-                let number = obj.get("number").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let name = obj.get("short_name").and_then(|v| v.as_str())
-                    .or_else(|| obj.get("name").and_then(|v| v.as_str()))
-                    .unwrap_or("unknown").to_string();
-                let raw_full_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or(&name).to_string();
-                let plugin = Self::buffer_plugin(obj).to_string();
-                let hidden = obj.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
-                let has_nicklist = obj.get("nicklist").and_then(|v| v.as_bool()).unwrap_or(true);
-                let relay_last_read_id = obj.get("last_read_line_id").and_then(Self::parse_id)
-                    .or_else(|| obj.get("last_read_line").and_then(|v| v.as_object()).and_then(|o| o.get("id")).and_then(Self::parse_id));
-
-                if let Some(raw_id) = raw_id {
-                    let full_id = format!("{}/{}", conn_prefix, raw_id);
-                    let full_full_name = format!("{}/{}", conn_prefix, raw_full_name);
-
-                    let mut topic = String::new();
-                    let mut modes = String::new();
-                    let mut kind = String::new();
-                    let mut server = String::new();
-
-                    let mut messages = Arc::default();
-                    let mut nicks = Arc::default();
-                    let mut activity = BufferActivity::None;
-                    let mut unread_count = 0u32;
-                    let mut last_read_id = None;
-                    let mut visit_start_marker_id = None;
-                    let mut last_markread_ts = None;
-
-                    // A reconnect drops the connection's buffers before this list arrives, so
-                    // `existing` is only found on a refresh (after any command, or a localvar
-                    // change). Keep the unread divider then: dropping it shifts the chat.
-                    if let Some(existing) = self.buffer_by_id(&full_id) {
-                        messages = existing.messages.clone();
-                        nicks = existing.nicks.clone();
-                        activity = existing.activity;
-                        unread_count = existing.unread_count;
-                        last_read_id = existing.last_read_id.clone();
-                        visit_start_marker_id = existing.visit_start_marker_id.clone();
-                        last_markread_ts = existing.last_markread_ts;
-                    }
-                    let muted = self.muted_buffer_names.contains(&full_full_name);
-                    let full_name_key = full_full_name.clone();
-                    if relay_last_read_id.is_some() {
-                        last_read_id = relay_last_read_id.clone();
-                    }
-
-                    // Use raw_full_name (without prefix) for metadata extraction
-                    Self::extract_metadata(obj, &mut topic, &mut modes, &mut kind, &mut server, &raw_full_name, &plugin);
-
-                    if let Some(nick) = obj.get("local_variables").and_then(|v| v.get("nick")).and_then(|v| v.as_str()) {
-                        if plugin == "irc" && !nick.is_empty() { own_nicks.push((server.clone(), nick.to_string())); }
-                    }
-                    if let Some(vars) = obj.get("local_variables").and_then(|v| v.as_object()) {
-                        self.weechat_localvars.insert(full_id.clone(), crate::ui::lag::vars_without_lag(vars));
-                        if plugin == "irc" && kind == "server" {
-                            lags.push((server.clone(), crate::ui::lag::weechat_lag(vars, now)));
-                        }
-                    }
-
-                    // Core and server buffers never have a usable nicklist regardless of
-                    // what the relay reports (unwrap_or(true) above can over-report).
-                    let effective_nicklist = has_nicklist
-                        && kind != "core"
-                        && kind != "server";
-
-                    new_conn_buffers.push(Buffer {
-                        id: full_id,
-                        number,
-                        name,
-                        full_name: full_full_name,
-                        plugin,
-                        kind,
-                        server,
-                        messages,
-                        nicks,
-                        activity,
-                        unread_count,
-                        last_read_id,
-                        topic,
-                        modes,
-                        hidden,
-                        muted,
-                        notify: self.buffer_notify.get(&full_name_key).copied().unwrap_or_default(),
-                        has_nicklist: effective_nicklist,
-                        visit_start_marker_id,
-                        last_markread_ts,
-                    });
-                }
-            }
+    /// Handles a buffer event that carries the whole buffer, such as opened, renamed,
+    /// moved or a changed local variable. Only that buffer is replaced or added, and
+    /// the list isn't fetched again.
+    fn handle_buffer_event(&mut self, conn_prefix: &str, resp: &WeeChatResponse) {
+        let Some(obj) = resp.body.as_ref().and_then(|b| b.as_object()) else { return };
+        let pfx = format!("{}/", conn_prefix);
+        // Nothing to patch until the first list is in. That list holds this buffer.
+        if !self.buffers.iter().any(|b| b.id.starts_with(&pfx)) {
+            return;
         }
+        let mut status = BufferStatus::default();
+        let Some(updated) = self.parse_buffer_obj(conn_prefix, obj, &mut status) else { return };
+        self.apply_buffer_status(conn_prefix, status);
+        let mut conn_buffers: Vec<Buffer> = self.buffers.iter()
+            .filter(|b| b.id.starts_with(&pfx) && b.id != updated.id)
+            .cloned()
+            .collect();
+        conn_buffers.push(updated);
+        self.apply_conn_buffers(conn_prefix, conn_buffers, false);
+    }
 
+    /// `buffer_closed` carries only the buffer id. The buffer is dropped from the list.
+    fn handle_buffer_closed(&mut self, conn_prefix: &str, resp: &WeeChatResponse) {
+        let Some(raw_id) = resp.buffer_id else { return };
+        let full_id = format!("{}/{}", conn_prefix, raw_id);
+        if self.buffer_idx_of(&full_id).is_none() {
+            return;
+        }
+        let pfx = format!("{}/", conn_prefix);
+        let conn_buffers: Vec<Buffer> = self.buffers.iter()
+            .filter(|b| b.id.starts_with(&pfx) && b.id != full_id)
+            .cloned()
+            .collect();
+        self.weechat_localvars.remove(&full_id);
+        self.typing.remove(&full_id);
+        self.apply_conn_buffers(conn_prefix, conn_buffers, false);
+    }
+
+    /// Our nick and the lag per IRC server, read from the buffers' local variables.
+    fn apply_buffer_status(&mut self, conn_prefix: &str, status: BufferStatus) {
         if let Some(conn) = self.connections.iter_mut().find(|c| c.prefix == conn_prefix) {
-            for (server, nick) in own_nicks {
+            for (server, nick) in status.own_nicks {
                 conn.server_status.entry(server).or_default().nick = nick;
             }
-            for (server, lag) in lags {
+            for (server, lag) in status.lags {
                 conn.lag.entry(server).or_default().apply(lag);
             }
         }
+    }
 
+    /// Turns a buffer object from the relay into the app's buffer. Lines, nicks and
+    /// unread state the app already holds for it are kept.
+    fn parse_buffer_obj(&mut self, conn_prefix: &str, obj: &serde_json::Map<String, Value>, status: &mut BufferStatus) -> Option<Buffer> {
+        let now = std::time::Instant::now();
+        let raw_id = obj.get("id").and_then(Self::parse_id)?;
+
+        let number = obj.get("number").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let name = obj.get("short_name").and_then(|v| v.as_str())
+            .or_else(|| obj.get("name").and_then(|v| v.as_str()))
+            .unwrap_or("unknown").to_string();
+        let raw_full_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or(&name).to_string();
+        let plugin = Self::buffer_plugin(obj).to_string();
+        let hidden = obj.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+        let has_nicklist = obj.get("nicklist").and_then(|v| v.as_bool()).unwrap_or(true);
+        let relay_last_read_id = obj.get("last_read_line_id").and_then(Self::parse_id)
+            .or_else(|| obj.get("last_read_line").and_then(|v| v.as_object()).and_then(|o| o.get("id")).and_then(Self::parse_id));
+
+        let full_id = format!("{}/{}", conn_prefix, raw_id);
+        let full_full_name = format!("{}/{}", conn_prefix, raw_full_name);
+
+        let mut topic = String::new();
+        let mut modes = String::new();
+        let mut kind = String::new();
+        let mut server = String::new();
+
+        let mut messages = Arc::default();
+        let mut nicks = Arc::default();
+        let mut activity = BufferActivity::None;
+        let mut unread_count = 0u32;
+        let mut last_read_id = None;
+        let mut visit_start_marker_id = None;
+        let mut last_markread_ts = None;
+
+        // A reconnect drops the connection's buffers before the first list comes in,
+        // so `existing` is found on a later list or a buffer event. Keep the unread
+        // divider then, or the chat jumps.
+        if let Some(existing) = self.buffer_by_id(&full_id) {
+            messages = existing.messages.clone();
+            nicks = existing.nicks.clone();
+            activity = existing.activity;
+            unread_count = existing.unread_count;
+            last_read_id = existing.last_read_id.clone();
+            visit_start_marker_id = existing.visit_start_marker_id.clone();
+            last_markread_ts = existing.last_markread_ts;
+        }
+        let muted = self.muted_buffer_names.contains(&full_full_name);
+        let full_name_key = full_full_name.clone();
+        if relay_last_read_id.is_some() {
+            last_read_id = relay_last_read_id.clone();
+        }
+
+        // Use raw_full_name (without prefix) for metadata extraction
+        Self::extract_metadata(obj, &mut topic, &mut modes, &mut kind, &mut server, &raw_full_name, &plugin);
+
+        if let Some(nick) = obj.get("local_variables").and_then(|v| v.get("nick")).and_then(|v| v.as_str()) {
+            if plugin == "irc" && !nick.is_empty() { status.own_nicks.push((server.clone(), nick.to_string())); }
+        }
+        if let Some(vars) = obj.get("local_variables").and_then(|v| v.as_object()) {
+            self.weechat_localvars.insert(full_id.clone(), crate::ui::lag::vars_without_lag(vars));
+            if plugin == "irc" && kind == "server" {
+                status.lags.push((server.clone(), crate::ui::lag::weechat_lag(vars, now)));
+            }
+        }
+
+        // Core and server buffers never have a usable nicklist regardless of
+        // what the relay reports (unwrap_or(true) above can over-report).
+        let effective_nicklist = has_nicklist
+            && kind != "core"
+            && kind != "server";
+
+        Some(Buffer {
+            id: full_id,
+            number,
+            name,
+            full_name: full_full_name,
+            plugin,
+            kind,
+            server,
+            messages,
+            nicks,
+            activity,
+            unread_count,
+            last_read_id,
+            topic,
+            modes,
+            hidden,
+            muted,
+            notify: self.buffer_notify.get(&full_name_key).copied().unwrap_or_default(),
+            has_nicklist: effective_nicklist,
+            visit_start_marker_id,
+            last_markread_ts,
+        })
+    }
+
+    /// Makes `new_conn_buffers` this connection's buffers. They get sorted and put in
+    /// the user's order, and if the open buffer is gone its neighbour is opened.
+    /// `whole_list` marks a full `GET /api/buffers` reply. Only that one asks for the
+    /// hotlist afterwards.
+    fn apply_conn_buffers(&mut self, conn_prefix: &str, mut new_conn_buffers: Vec<Buffer>, whole_list: bool) {
         if !new_conn_buffers.is_empty() {
             // The first list after connecting is logged. Later ones follow buffer
             // events, which come in dozens when WeeChat reconnects a network.
-            let first_list = {
+            let first_list = whole_list && {
                 let pfx = format!("{}/", conn_prefix);
                 !self.buffers.iter().any(|b| b.id.starts_with(&pfx))
             };
@@ -1022,10 +1068,13 @@ impl WeeChatApp {
                 }
             }
 
+            // Lines that came in before their buffer was listed.
+            self.replay_pending_lines(conn_prefix);
+
             if first_list {
                 self.log_conn_for(conn_prefix, "→ GET /api/hotlist");
             }
-            if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix) {
+            if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix).filter(|_| whole_list) {
                 if first_list {
                     conn.client.fetch_hotlist();
                 } else {
@@ -1033,6 +1082,9 @@ impl WeeChatApp {
                 }
             }
         }
+        // Whatever is left belongs to buffers the list does not have.
+        let pfx = format!("{}/", conn_prefix);
+        self.pending_weechat_lines.retain(|id, _| !id.starts_with(&pfx));
     }
 
     fn handle_hotlist(&mut self, conn_prefix: &str, resp: WeeChatResponse) {
@@ -1065,16 +1117,16 @@ impl WeeChatApp {
                         continue;
                     }
                     if let Some(buffer) = self.buffer_by_id_mut(&buffer_id) {
-                        buffer.activity = match priority {
-                            3 => BufferActivity::Highlight,
-                            2 | 1 => BufferActivity::Message,
-                            _ => BufferActivity::Metadata,
-                        };
+                        let Some(mapped) = hotlist_activity(priority, buffer.notify) else { continue };
+                        buffer.activity = buffer.activity.max(mapped);
                         if let Some(count_arr) = obj.get("count").and_then(|v| v.as_array()) {
-                            let msg  = count_arr.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
-                            let priv_msg = count_arr.get(2).and_then(|v| v.as_i64()).unwrap_or(0);
-                            let hl   = count_arr.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
-                            buffer.unread_count = (msg + priv_msg + hl) as u32;
+                            let n = |i: usize| count_arr.get(i).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+                            let total = if buffer.notify == NotifyLevel::Mentions {
+                                n(2) + n(3)
+                            } else {
+                                n(1) + n(2) + n(3)
+                            };
+                            buffer.unread_count = buffer.unread_count.max(total.min(u32::MAX as i64) as u32);
                         }
                     }
                 }
@@ -1349,113 +1401,132 @@ impl WeeChatApp {
         let body = Self::body_as_vec(&resp);
         for val in body {
             if let Some(obj) = val.as_object() {
-                let displayed = obj.get("displayed").and_then(|v| v.as_bool()).unwrap_or(true);
                 let raw_buffer_id = resp.buffer_id.map(|i| i.to_string())
                     .or_else(|| obj.get("buffer_id").and_then(Self::parse_id));
-
-                let is_highlight = obj.get("highlight").and_then(|v| v.as_bool()).unwrap_or(false);
-                let notify_level = obj.get("notify_level")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-                    .unwrap_or(0);
-                let is_self_msg = Self::has_tag(obj, "self_msg");
-                let is_notify_none = Self::has_tag(obj, "notify_none");
-                let is_join_part = Self::has_tag(obj, "irc_join")
-                    || Self::has_tag(obj, "irc_part")
-                    || Self::has_tag(obj, "irc_quit");
-
-                if let Some(raw_buffer_id) = raw_buffer_id {
-                    let buffer_id = format!("{}/{}", conn_prefix, raw_buffer_id);
-                    let prefix = obj.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
-                    let message = obj.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                    let id = obj.get("id").and_then(Self::parse_id)
-                        .unwrap_or_else(|| Utc::now().timestamp_nanos_opt().unwrap_or(0).to_string());
-                    let timestamp = Self::parse_date(obj.get("date"));
-
-                    let line = Line::new(id, timestamp, prefix.to_string(), message.to_string(), displayed, is_highlight);
-                    self.weechat_list_row(&buffer_id, message);
-
-                    let is_selected = self.selected_buffer_id.as_deref() == Some(&buffer_id);
-                    let mut notify_data: Option<(String, String, String)> = None;
-                    let mut new_mention = false;
-                    // Our own message coming back: it takes the place of the local line.
-                    if is_self_msg {
-                        if let Some(idx) = self.buffer_idx_of(&buffer_id) {
-                            let buffer = &mut self.buffers[idx];
-                            if self.pending_echoes.reconcile(&buffer_id, Arc::make_mut(&mut buffer.messages), &line) {
-                                if is_selected { buffer.last_read_id = Some(line.id.clone()); }
-                                continue;
-                            }
+                // A new buffer's first line can beat the buffer list: keep it until the list is in.
+                if let Some(raw) = &raw_buffer_id {
+                    let buffer_id = format!("{}/{}", conn_prefix, raw);
+                    if self.buffer_idx_of(&buffer_id).is_none() {
+                        let held = self.pending_weechat_lines.entry(buffer_id).or_default();
+                        if held.len() < PENDING_LINES_PER_BUFFER {
+                            held.push(val.clone());
                         }
+                        continue;
                     }
-                    if let Some(idx) = self.buffer_idx_of(&buffer_id) {
-                        let buffer = &mut self.buffers[idx];
-                        if let Some(pos) = buffer.messages.iter().rposition(|m| m.id == line.id) {
-                            // Buffers with free content (fset, highmon…) reprint a line at the
-                            // same y, which reuses its id: replace the old text.
-                            if buffer.messages[pos].message != line.message || buffer.messages[pos].prefix != line.prefix {
-                                Arc::make_mut(&mut buffer.messages)[pos] = line.clone();
-                            }
-                        } else {
-                            Arc::make_mut(&mut buffer.messages).push_back(line.clone());
-                            if buffer.messages.len() > MAX_STORED_LINES {
-                                Arc::make_mut(&mut buffer.messages).pop_front();
-                            }
-                            new_mention = is_highlight && displayed && !is_self_msg && !is_selected
-                                && !buffer.muted && buffer.name != "highmon"
-                                && !crate::ui::app::is_highmon_buffer(&buffer.full_name);
+                }
+                self.handle_line_obj(conn_prefix, resp.buffer_id, obj);
+            }
+        }
+    }
 
-                            if is_selected {
-                                buffer.last_read_id = Some(line.id.clone());
-                            } else if crate::ui::fset::is_fset_buffer(&buffer.full_name) || crate::ui::scripts::is_script_buffer(&buffer.full_name) {
-                                // fset and the script manager redraw themselves a line at a time,
-                                // so there's nothing to read.
-                            } else if displayed && !buffer.muted && !is_notify_none && !is_self_msg
-                                && (buffer.notify != NotifyLevel::Mentions || is_highlight || notify_level == 3)
-                            {
-                                // Every message notifies at the All level; WeeChat's own
-                                // notify levels say what is a message (2) or private (3).
-                                let notifies = is_highlight || notify_level == 3
-                                    || (buffer.notify == NotifyLevel::All && notify_level >= 2);
-                                let activity = if notifies {
-                                    BufferActivity::Highlight
-                                } else if notify_level == 2 {
-                                    BufferActivity::Message
-                                } else if is_join_part {
-                                    BufferActivity::Metadata
-                                } else {
-                                    BufferActivity::Metadata
-                                };
+    /// Plays the lines held for buffers that were unknown when they arrived.
+    fn replay_pending_lines(&mut self, conn_prefix: &str) {
+        let pfx = format!("{}/", conn_prefix);
+        let ids: Vec<String> = self.pending_weechat_lines.keys()
+            .filter(|id| id.starts_with(&pfx) && self.buffer_idx_of(id).is_some())
+            .cloned()
+            .collect();
+        for id in ids {
+            let raw = id[pfx.len()..].parse::<i64>().ok();
+            for val in self.pending_weechat_lines.remove(&id).unwrap_or_default() {
+                if let Some(obj) = val.as_object() {
+                    self.handle_line_obj(conn_prefix, raw, obj);
+                }
+            }
+        }
+    }
 
-                                if !is_join_part {
-                                    buffer.unread_count = buffer.unread_count.saturating_add(1);
-                                }
+    fn handle_line_obj(&mut self, conn_prefix: &str, resp_buffer_id: Option<i64>, obj: &serde_json::Map<String, Value>) {
+        let displayed = obj.get("displayed").and_then(|v| v.as_bool()).unwrap_or(true);
+        let raw_buffer_id = resp_buffer_id.map(|i| i.to_string())
+            .or_else(|| obj.get("buffer_id").and_then(Self::parse_id));
 
-                                if activity > buffer.activity {
-                                    buffer.activity = activity;
-                                    self.cleared_buffer_ids.remove(&buffer_id);
-                                }
+        let is_highlight = obj.get("highlight").and_then(|v| v.as_bool()).unwrap_or(false);
+        let notify_level = obj.get("notify_level")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            .unwrap_or(0);
+        let is_self_msg = Self::has_tag(obj, "self_msg");
+        let is_notify_none = Self::has_tag(obj, "notify_none");
+        let is_join_part = Self::has_tag(obj, "irc_join")
+            || Self::has_tag(obj, "irc_part")
+            || Self::has_tag(obj, "irc_quit");
 
-                                if notifies {
-                                    notify_data = Some((
-                                        buffer.name.clone(),
-                                        prefix.to_string(),
-                                        message.to_string(),
-                                    ));
-                                }
-                            }
+        let Some(raw_buffer_id) = raw_buffer_id else { return };
+        let buffer_id = format!("{}/{}", conn_prefix, raw_buffer_id);
+        let prefix = obj.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+        let message = obj.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        let id = obj.get("id").and_then(Self::parse_id)
+            .unwrap_or_else(|| Utc::now().timestamp_nanos_opt().unwrap_or(0).to_string());
+        let timestamp = Self::parse_date(obj.get("date"));
+
+        let line = Line::new(id, timestamp, prefix.to_string(), message.to_string(), displayed, is_highlight);
+        self.weechat_list_row(&buffer_id, message);
+
+        let is_selected = self.selected_buffer_id.as_deref() == Some(&buffer_id);
+        let mut notify_data: Option<(String, String, String)> = None;
+        let mut new_mention = false;
+        // Our own message coming back: it takes the place of the local line.
+        if is_self_msg {
+            if let Some(idx) = self.buffer_idx_of(&buffer_id) {
+                let buffer = &mut self.buffers[idx];
+                if self.pending_echoes.reconcile(&buffer_id, Arc::make_mut(&mut buffer.messages), &line) {
+                    if is_selected { buffer.last_read_id = Some(line.id.clone()); }
+                    return;
+                }
+            }
+        }
+        if let Some(idx) = self.buffer_idx_of(&buffer_id) {
+            let buffer = &mut self.buffers[idx];
+            if let Some(pos) = buffer.messages.iter().rposition(|m| m.id == line.id) {
+                // Buffers with free content (fset, highmon…) reprint a line at the
+                // same y, which reuses its id: replace the old text.
+                if buffer.messages[pos].message != line.message || buffer.messages[pos].prefix != line.prefix {
+                    Arc::make_mut(&mut buffer.messages)[pos] = line.clone();
+                }
+            } else {
+                Arc::make_mut(&mut buffer.messages).push_back(line.clone());
+                if buffer.messages.len() > MAX_STORED_LINES {
+                    Arc::make_mut(&mut buffer.messages).pop_front();
+                }
+                new_mention = is_highlight && displayed && !is_self_msg && !is_selected
+                    && !buffer.muted && buffer.name != "highmon"
+                    && !crate::ui::app::is_highmon_buffer(&buffer.full_name);
+
+                if is_selected {
+                    buffer.last_read_id = Some(line.id.clone());
+                } else if crate::ui::fset::is_fset_buffer(&buffer.full_name) || crate::ui::scripts::is_script_buffer(&buffer.full_name) {
+                    // fset and the script manager redraw themselves a line at a time,
+                    // so there's nothing to read.
+                } else if displayed && !buffer.muted && !is_notify_none && !is_self_msg {
+                    if let Some((activity, notifies)) = weechat_line_activity(notify_level, is_highlight, buffer.notify) {
+                        if !is_join_part {
+                            buffer.unread_count = buffer.unread_count.saturating_add(1);
                         }
-                    }
-                    if is_selected {
-                        self.read_sync_soon();
-                    }
-                    if new_mention {
-                        self.count_mention(&buffer_id);
-                    }
-                    if let Some((name, p, m)) = notify_data {
-                        self.notify_highlight(&buffer_id, &name, &p, &m);
+
+                        if activity > buffer.activity {
+                            buffer.activity = activity;
+                            self.cleared_buffer_ids.remove(&buffer_id);
+                        }
+
+                        if notifies {
+                            notify_data = Some((
+                                buffer.name.clone(),
+                                prefix.to_string(),
+                                message.to_string(),
+                            ));
+                        }
                     }
                 }
             }
+        }
+        if is_selected {
+            self.read_sync_soon();
+        }
+        if new_mention {
+            self.count_mention(&buffer_id);
+        }
+        if let Some((name, p, m)) = notify_data {
+            self.notify_highlight(&buffer_id, &name, &p, &m);
         }
     }
 
@@ -1552,11 +1623,59 @@ pub(crate) fn apply_buffer_order(buffers: &mut [Buffer], order: &[String], key: 
 
 /// The buffer of a connection (ids starting with `pfx`) closest to where a closed
 /// one was in the list.
+/// Each IRC server's nick and lag, read from the buffers' local variables and
+/// applied to the connection in one go.
+#[derive(Default)]
+struct BufferStatus {
+    /// Our nick per server.
+    own_nicks: Vec<(String, String)>,
+    /// Each server's lag, from its server buffer.
+    lags: Vec<(String, crate::relay::backend::Lag)>,
+}
+
 fn nearest_left(buffers: &[Buffer], pfx: &str, pos: usize) -> Option<String> {
     buffers.iter().enumerate()
         .filter(|(_, b)| b.id.starts_with(pfx))
         .min_by_key(|(i, _)| i.abs_diff(pos))
         .map(|(_, b)| b.id.clone())
+}
+
+/// Most lines held for one buffer that the list has not shown yet.
+const PENDING_LINES_PER_BUFFER: usize = 200;
+
+/// How a new line counts for its buffer, from WeeChat's notify level (-1 none, 0 low,
+/// 1 message, 2 private, 3 highlight). Returns the activity and whether it notifies,
+/// or None when the buffer only wants mentions and this is not one.
+fn weechat_line_activity(notify_level: i64, is_highlight: bool, level: NotifyLevel) -> Option<(BufferActivity, bool)> {
+    let private_or_more = notify_level >= 2;
+    if level == NotifyLevel::Mentions && !is_highlight && !private_or_more {
+        return None;
+    }
+    let notifies = is_highlight || private_or_more
+        || (level == NotifyLevel::All && notify_level >= 1);
+    let activity = if notifies {
+        BufferActivity::Highlight
+    } else if notify_level == 1 {
+        BufferActivity::Message
+    } else {
+        BufferActivity::Metadata
+    };
+    Some((activity, notifies))
+}
+
+/// What a hotlist entry's priority says about a buffer, or None to leave it alone.
+/// The caller keeps the higher of this and what the buffer already shows.
+fn hotlist_activity(priority: i64, level: NotifyLevel) -> Option<BufferActivity> {
+    if priority >= 2 {
+        return Some(BufferActivity::Highlight);
+    }
+    if level == NotifyLevel::Mentions {
+        return None;
+    }
+    if level == NotifyLevel::All && priority >= 1 {
+        return Some(BufferActivity::Highlight);
+    }
+    Some(if priority == 1 { BufferActivity::Message } else { BufferActivity::Metadata })
 }
 
 /// What a typing event from the relay says, once parsed.
@@ -1585,6 +1704,53 @@ fn parse_typing_event(resp: &WeeChatResponse) -> Option<TypingChange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_activity_follows_weechat_notify_levels() {
+        use NotifyLevel::*;
+        assert_eq!(weechat_line_activity(1, false, Default), Some((BufferActivity::Message, false)));
+        assert_eq!(weechat_line_activity(2, false, Default), Some((BufferActivity::Highlight, true)));
+        assert_eq!(weechat_line_activity(3, true, Default), Some((BufferActivity::Highlight, true)));
+        assert_eq!(weechat_line_activity(0, false, Default), Some((BufferActivity::Metadata, false)));
+        assert_eq!(weechat_line_activity(1, true, Default), Some((BufferActivity::Highlight, true)));
+    }
+
+    #[test]
+    fn line_activity_mentions_drops_plain_messages() {
+        use NotifyLevel::*;
+        assert_eq!(weechat_line_activity(1, false, Mentions), None);
+        assert_eq!(weechat_line_activity(0, false, Mentions), None);
+        assert_eq!(weechat_line_activity(2, false, Mentions), Some((BufferActivity::Highlight, true)));
+        assert_eq!(weechat_line_activity(1, true, Mentions), Some((BufferActivity::Highlight, true)));
+    }
+
+    #[test]
+    fn line_activity_all_raises_messages() {
+        use NotifyLevel::*;
+        assert_eq!(weechat_line_activity(1, false, All), Some((BufferActivity::Highlight, true)));
+        assert_eq!(weechat_line_activity(0, false, All), Some((BufferActivity::Metadata, false)));
+    }
+
+    #[test]
+    fn hotlist_priority_maps_with_the_notify_level() {
+        use NotifyLevel::*;
+        assert_eq!(hotlist_activity(3, Default), Some(BufferActivity::Highlight));
+        assert_eq!(hotlist_activity(2, Default), Some(BufferActivity::Highlight));
+        assert_eq!(hotlist_activity(1, Default), Some(BufferActivity::Message));
+        assert_eq!(hotlist_activity(0, Default), Some(BufferActivity::Metadata));
+        assert_eq!(hotlist_activity(1, All), Some(BufferActivity::Highlight));
+        assert_eq!(hotlist_activity(0, All), Some(BufferActivity::Metadata));
+        assert_eq!(hotlist_activity(1, Mentions), None);
+        assert_eq!(hotlist_activity(0, Mentions), None);
+        assert_eq!(hotlist_activity(2, Mentions), Some(BufferActivity::Highlight));
+    }
+
+    #[test]
+    fn hotlist_merge_never_lowers_activity() {
+        let mapped = hotlist_activity(1, NotifyLevel::Default).unwrap();
+        assert_eq!(BufferActivity::Highlight.max(mapped), BufferActivity::Highlight);
+        assert_eq!(BufferActivity::None.max(mapped), BufferActivity::Message);
+    }
 
     fn typing_resp(event: &str, buffer_id: Option<i64>, body: Option<Value>) -> WeeChatResponse {
         WeeChatResponse {

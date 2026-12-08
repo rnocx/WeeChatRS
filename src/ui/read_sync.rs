@@ -3,10 +3,11 @@
 //! marker to its end, and a buffer read in WeeChat is read here. WeeChat can also
 //! follow along, switching to the buffer that is opened here.
 //!
-//! The relay says when a buffer enters the hotlist but not when it leaves, so the
-//! hotlist is asked for every few seconds and a buffer that was in it and no longer
-//! is was read in WeeChat. A buffer that never entered it (the one WeeChat itself
-//! has open) is left alone: its lines are counted here as they arrive.
+//! The relay pushes no hotlist events. Buffers enter it through the lines that
+//! arrive here and the polled hotlist, so the hotlist is asked for every few
+//! seconds and a buffer that was in it and no longer is was read in WeeChat. A
+//! buffer that never entered it (the one WeeChat itself has open) is left alone:
+//! its lines are counted here as they arrive.
 
 use std::time::{Duration, Instant};
 

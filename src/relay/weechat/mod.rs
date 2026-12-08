@@ -519,9 +519,13 @@ impl BackendClient for WeeChatClient {
         );
     }
 
+    /// `filtered=between` (WeeChat 5.0) counts only lines /filter leaves visible and
+    /// still sends the hidden ones between them. A busy channel full of joins then
+    /// gets `count` real lines, and "Show filtered lines" keeps working. Older relays
+    /// ignore the parameter and count every line.
     fn fetch_lines(&self, buffer_id: &str, count: usize) {
         self.send_api(
-            &format!("GET /api/buffers/{}/lines?lines=-{}", buffer_id, count),
+            &format!("GET /api/buffers/{}/lines?lines=-{}&filtered=between", buffer_id, count),
             Some(&format!("_buffer_lines:{}", buffer_id)),
             None,
         );
@@ -600,7 +604,9 @@ impl BackendClient for WeeChatClient {
         self.send_api(
             "POST /api/sync",
             None,
-            Some(serde_json::json!({"colors": "ansi", "input": false, "typing": true})),
+            // Nicklist events are on by default in every relay version, but the
+            // nicklist depends on them, so they're asked for by name.
+            Some(serde_json::json!({"colors": "ansi", "nicks": true, "input": false, "typing": true})),
         );
     }
 
