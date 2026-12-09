@@ -528,6 +528,18 @@ impl WeeChatApp {
             match event.as_str() {
                 "buffer_line_added" => self.handle_line_added(conn_prefix, resp),
                 "buffer_line_data_changed" => self.handle_line_changed(conn_prefix, resp),
+                // WeeChat 5.0: the last line of a free buffer (fset, the script manager)
+                // was deleted. The body is that line, and its id is its y.
+                "buffer_line_removed" => {
+                    let line_id = resp.body.as_ref().and_then(|b| b.get("id")).and_then(Self::parse_id);
+                    if let (Some(raw_id), Some(line_id)) = (resp.buffer_id, line_id) {
+                        if let Some(buffer) = self.buffer_by_id_mut(&format!("{}/{}", conn_prefix, raw_id)) {
+                            if let Some(pos) = buffer.messages.iter().position(|m| m.id == line_id) {
+                                Arc::make_mut(&mut buffer.messages).remove(pos);
+                            }
+                        }
+                    }
+                }
                 // Relay API 0.7.0 (WeeChat's development branch): a nick's typing state,
                 // or everyone's cleared in a buffer.
                 "typing_nick_changed" | "typing_buffer_reset" => match parse_typing_event(&resp) {
