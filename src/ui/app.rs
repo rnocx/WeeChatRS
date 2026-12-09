@@ -315,6 +315,18 @@ fn nick_styles_in_chat<'a>(lines: impl Iterator<Item = &'a Line>) -> HashMap<Str
 /// the last part with a letter or digit; mode characters (@, +) and
 /// weechat.look.nick_prefix/suffix usually come in parts of their own colour.
 pub(crate) fn prefix_nick(line: &Line) -> Option<(&str, &crate::ui::ansi::ANSISection)> {
+    // WeeChat 5.0 shows a notice as "-alice-", or "-alice:@#test-" when it went to
+    // a target other than the buffer's channel. The target comes last, so the nick
+    // is read before the colon. A nick never starts with a dash.
+    if let Some(inner) = line.plain_prefix.trim().strip_prefix('-').and_then(|p| p.strip_suffix('-')) {
+        let nick = inner.split(':').next()?.trim_start_matches(|c: char| "~&@%+!".contains(c));
+        if nick.is_empty() {
+            return None;
+        }
+        let part = line.parsed_prefix.iter().find(|s| s.text.contains(nick))?;
+        let start = part.text.find(nick)?;
+        return Some((&part.text[start..start + nick.len()], part));
+    }
     let part = line.parsed_prefix.iter().rev().find(|s| s.text.chars().any(char::is_alphanumeric))?;
     let name = part.text.trim()
         .trim_start_matches(|c: char| "~&@%+!<(".contains(c))
@@ -4560,6 +4572,21 @@ impl eframe::App for WeeChatApp {
 mod tests {
     use super::read_capped;
     use super::{extract_html_title, extract_meta_description, extract_og_tag, BackendType, ConnectionProfile, WeeChatApp};
+
+    #[test]
+    fn notice_prefixes_give_the_sender() {
+        let nick_of = |prefix: &str| {
+            let line = crate::relay::models::Line::new("1".into(), chrono::Utc::now(), prefix.into(), "hi".into(), true, false);
+            super::prefix_nick(&line).map(|(n, _)| n.to_string())
+        };
+        let c = |code: u8, text: &str| format!("\x1b[{code}m{text}\x1b[0m");
+        assert_eq!(nick_of(&format!("{}{}{}", c(32, "-"), c(33, "alice"), c(32, "-"))).as_deref(), Some("alice"));
+        assert_eq!(nick_of(&format!("{}{}{}{}", c(32, "-"), c(33, "alice"), c(32, ":"), c(36, "@#test-"))).as_deref(), Some("alice"));
+        assert_eq!(nick_of("-alice:bob-").as_deref(), Some("alice"));
+        assert_eq!(nick_of("-@alice:@#test-").as_deref(), Some("alice"));
+        assert_eq!(nick_of("--"), None);
+        assert_eq!(nick_of("@alice").as_deref(), Some("alice"));
+    }
 
     #[test]
     fn preview_tags_survive_letters_that_change_size_when_lowercased() {
