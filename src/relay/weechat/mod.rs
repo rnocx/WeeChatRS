@@ -592,6 +592,10 @@ impl BackendClient for WeeChatClient {
         let _ = self.cmd_tx.send(ClientCommand::FetchBufferList);
     }
 
+    fn fetch_version(&self) {
+        self.send_api("GET /api/version", Some("_version"), None);
+    }
+
     fn fetch_hotlist(&self) {
         self.send_api("GET /api/hotlist", Some("_hotlist"), None);
     }
@@ -612,7 +616,7 @@ impl BackendClient for WeeChatClient {
 
     /// `POST /api/typing` (relay API 0.7.0, which for now is only in WeeChat's
     /// development branch). WeeChat only passes it on to IRC when its own typing
-    /// options are on, and older relays answer 404.
+    /// options are on. The app only calls it on a relay that reported 0.7.0.
     fn send_typing(&self, buffer_id: &str, state: crate::relay::backend::TypingState) {
         let Ok(id) = buffer_id.parse::<i64>() else { return };
         self.send_api(

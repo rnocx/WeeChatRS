@@ -17,6 +17,8 @@ const PAUSED_FOR: Duration = Duration::from_secs(30);
 const RESEND_AFTER: Duration = Duration::from_secs(3);
 /// No keystroke for this long and we say "paused".
 const PAUSE_AFTER: Duration = Duration::from_secs(5);
+/// The first WeeChat relay API that takes `POST /api/typing` (0.7.0, WeeChat 5.0).
+const RELAY_API_TYPING: u32 = 0x00_07_00;
 
 /// What we last told the others about our typing.
 pub(crate) struct TypingSent {
@@ -109,6 +111,16 @@ impl WeeChatApp {
     }
 
     fn send_typing_state(&self, buffer_id: &str, state: TypingState) {
+        // WeeChat takes typing from relay API 0.7.0 (5.0). Until the relay has said
+        // which version it runs, nothing is sent.
+        let older_weechat = self.connections.iter().any(|c| {
+            buffer_id.starts_with(&format!("{}/", c.prefix))
+                && c.backend_type == crate::ui::app::BackendType::WeeChat
+                && c.relay_api.is_none_or(|v| v < RELAY_API_TYPING)
+        });
+        if older_weechat {
+            return;
+        }
         if let Some((client, raw_id)) = self.client_for_buffer(buffer_id) {
             client.send_typing(&raw_id, state);
         }

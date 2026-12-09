@@ -225,6 +225,9 @@ pub trait BackendClient: Send {
     /// IRC backends receive this passively via protocol events; default is a no-op.
     fn refresh_buffer(&self, _buffer_id: &str) {}
 
+    /// Ask the server for its version. Only WeeChat answers; default is a no-op.
+    fn fetch_version(&self) {}
+
     /// Request the full buffer list. IRC backends discover buffers via JOIN/NAMES;
     /// default is a no-op.
     fn fetch_buffer_list(&self) {}

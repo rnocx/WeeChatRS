@@ -726,6 +726,9 @@ pub struct ConnectionHandle {
     pub lag: HashMap<String, crate::ui::lag::NetworkLag>,
     /// Lag to the connection's own server: the WeeChat relay, Injected.
     pub link_lag: crate::ui::lag::NetworkLag,
+    /// The WeeChat relay's API version as WeeChat numbers it (0.7.0 is 0x000700),
+    /// once `GET /api/version` has answered.
+    pub relay_api: Option<u32>,
     #[allow(dead_code)] // held for Drop — kills the ssh process on disconnect
     pub ssh_tunnel: Option<crate::ui::ssh_tunnel::SshTunnel>,
 }
@@ -2199,6 +2202,7 @@ impl WeeChatApp {
             server_status: HashMap::new(),
             lag: HashMap::new(),
             link_lag: Default::default(),
+            relay_api: None,
             ssh_tunnel,
         };
 

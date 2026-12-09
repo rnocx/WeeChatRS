@@ -19,6 +19,7 @@ impl WeeChatApp {
                 if let Some(conn) = self.connections.iter_mut().find(|c| c.prefix == conn_prefix) {
                     conn.lag.clear();
                     conn.link_lag = Default::default();
+                    conn.relay_api = None;
                     conn.is_connecting = false;
                     conn.connecting_pending = false;
                     conn.auth_error = None;
@@ -58,6 +59,7 @@ impl WeeChatApp {
                 // Fetch buffer list and sync subscriptions on connected connection
                 let conn_prefix_owned = conn_prefix.to_string();
                 if let Some(conn) = self.connections.iter().find(|c| c.prefix == conn_prefix_owned) {
+                    conn.client.fetch_version();
                     conn.client.fetch_buffer_list();
                     conn.client.sync_subscriptions();
                 }
@@ -500,6 +502,9 @@ impl WeeChatApp {
             }
             if id == "_list_buffers" {
                 self.handle_buffer_list(conn_prefix, resp);
+                return;
+            } else if id == "_version" {
+                self.handle_version(conn_prefix, &resp);
                 return;
             } else if id == "_hotlist" || id == "_hotlist_poll" {
                 self.handle_hotlist(conn_prefix, resp);
@@ -1085,6 +1090,20 @@ impl WeeChatApp {
         // Whatever is left belongs to buffers the list does not have.
         let pfx = format!("{}/", conn_prefix);
         self.pending_weechat_lines.retain(|id, _| !id.starts_with(&pfx));
+    }
+
+    /// `GET /api/version`: logged, and kept so features newer than the relay are
+    /// left out.
+    fn handle_version(&mut self, conn_prefix: &str, resp: &WeeChatResponse) {
+        let Some(body) = resp.body.as_ref() else { return };
+        let text = |key: &str| body.get(key).and_then(|v| v.as_str()).unwrap_or("?").to_string();
+        let api = body.get("relay_api_version_number").and_then(|v| v.as_u64()).map(|n| n as u32);
+        self.log_conn_for(conn_prefix, format!(
+            "WeeChat {}, relay API {}", text("weechat_version"), text("relay_api_version")
+        ));
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.prefix == conn_prefix) {
+            conn.relay_api = api;
+        }
     }
 
     fn handle_hotlist(&mut self, conn_prefix: &str, resp: WeeChatResponse) {
