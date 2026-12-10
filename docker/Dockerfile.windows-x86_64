@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y \
     gcc-mingw-w64-x86-64 \
     binutils-mingw-w64-x86-64 \
     pkg-config \
-    curl protobuf-compiler zip \
+    curl protobuf-compiler zip gettext \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add x86_64-pc-windows-gnu

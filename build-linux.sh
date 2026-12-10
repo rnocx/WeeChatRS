@@ -96,6 +96,8 @@ setup_zigbuild() {
         "${venv}/bin/pip" install --quiet "cargo-zigbuild==${ZIGBUILD_VERSION}" "ziglang==${ZIG_VERSION}"
     fi
     export PATH="${venv}/bin:${PATH}"
+    # The ziglang wheel exposes a Python module rather than a `zig` command.
+    ln -sf "$("${venv}/bin/python" -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).parent / "zig")')" "${venv}/bin/zig"
 }
 
 check_deps

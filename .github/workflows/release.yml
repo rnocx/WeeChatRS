@@ -62,6 +62,7 @@ jobs:
         run: |
           python3 -m venv ~/zigbuild
           ~/zigbuild/bin/pip install --quiet cargo-zigbuild==0.24.0 ziglang==0.16.0
+          ln -sf "$(~/zigbuild/bin/python -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).parent / "zig")')" ~/zigbuild/bin/zig
           echo ~/zigbuild/bin >> "$GITHUB_PATH"
       - name: Build native OTR dependencies
         run: |
@@ -102,7 +103,7 @@ jobs:
       - name: Install MinGW
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 pkg-config protobuf-compiler
+          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 pkg-config protobuf-compiler gettext
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu

@@ -13,6 +13,9 @@ prefix=$(cd "$prefix_arg" && pwd -P)
 stamp=.weechatrs-crypto-v2
 if [[ "$host" == *mingw* ]]; then stamp=.weechatrs-crypto-windows-v3; fi
 if [ -f "$prefix/$stamp" ]; then exit 0; fi
+if [[ "$host" == *mingw* ]]; then
+    command -v msgfmt >/dev/null || { echo "Install gettext (msgfmt) to build Windows crypto libraries" >&2; exit 1; }
+fi
 cache=${CRYPTO_SOURCE_CACHE:-"$PWD/target/crypto-sources"}
 mkdir -p "$cache"
 cache=$(cd "$cache" && pwd -P)
@@ -43,7 +46,7 @@ PY
     tar -xf "$cache/$archive" -C "$work"
     (
         cd "$work/$name"
-        ./configure "${args[@]}" "$@"
+        ./configure "${args[@]}" "$@" || { cat config.log >&2; exit 1; }
         make_args=(V=1)
         # Only the library is shipped. libotr's old Linux-only regression
         # executable does not build with modern socket headers.
