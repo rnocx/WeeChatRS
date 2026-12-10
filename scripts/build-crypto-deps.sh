@@ -11,7 +11,7 @@ fi
 mkdir -p "$prefix_arg"
 prefix=$(cd "$prefix_arg" && pwd -P)
 stamp=.weechatrs-crypto-v2
-if [[ "$host" == *mingw* ]]; then stamp=.weechatrs-crypto-windows-v4; fi
+if [[ "$host" == *mingw* ]]; then stamp=.weechatrs-crypto-windows-v5; fi
 if [[ "$host" == *linux* ]]; then stamp=.weechatrs-crypto-linux-v3; fi
 if [ -f "$prefix/$stamp" ]; then exit 0; fi
 if [[ "$host" == *mingw* ]]; then
@@ -56,7 +56,9 @@ PY
             # libotr adds -fstack-protector-all to compilation, but omits it
             # from the link. Include GCC's runtime statically in the DLL.
             ssp=$(${CC:-cc} -print-file-name=libssp.a)
-            if [ -f "$ssp" ]; then export LIBS="${LIBS:-} $ssp"; fi
+            # Pass the archive to the linker directly: old libtool otherwise
+            # discards static archives when producing a Windows shared library.
+            if [ -f "$ssp" ]; then export LIBS="${LIBS:-} -Wl,$ssp"; fi
         fi
         ./configure "${args[@]}" "$@" || { cat config.log >&2; exit 1; }
         make_args=(V=1)
