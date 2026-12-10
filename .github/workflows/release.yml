@@ -121,16 +121,30 @@ jobs:
           mkdir -p out
           packaging/windows/package.sh target/x86_64-pc-windows-gnu/release/weechat-rs.exe \
             "$PWD/target/crypto/x86_64-pc-windows-gnu" "${{ needs.version.outputs.version }}" out
-      - name: Test packaged Windows encryption under Wine
-        run: |
-          sudo apt-get install -y wine64 xvfb
-          unzip -q "out/WeeChatRS-${{ needs.version.outputs.version }}-windows-x86_64.zip" -d packaged
-          WINEDEBUG=-all xvfb-run -a wine packaged/weechat-rs.exe --crypto-self-test
       - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64
           path: out/*.zip
           if-no-files-found: error
+
+  windows-test:
+    needs: [version, windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-x86_64
+          path: out
+      - name: Test packaged Windows encryption
+        shell: pwsh
+        run: |
+          Expand-Archive "out/WeeChatRS-${{ needs.version.outputs.version }}-windows-x86_64.zip" packaged
+          $process = Start-Process "$PWD/packaged/weechat-rs.exe" -ArgumentList '--crypto-self-test' -Wait -PassThru -RedirectStandardOutput crypto-result.txt -RedirectStandardError crypto-error.txt
+          Get-Content crypto-result.txt
+          Get-Content crypto-error.txt
+          if ($process.ExitCode -ne 0) { throw "Encryption self-test exited with $($process.ExitCode)" }
+          $result = Get-Content crypto-result.txt | ConvertFrom-Json
+          if (-not $result.otr -or -not $result.signal) { throw 'Both encryption engines must pass' }
 
   macos:
     needs: version
@@ -176,7 +190,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, linux, windows, macos, flatpak]
+    needs: [version, linux, windows, windows-test, macos, flatpak]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
