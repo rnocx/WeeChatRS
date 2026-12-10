@@ -19,10 +19,10 @@ mkdir -p "${stage}/icons/256x256" "${stage}/icons/512x512"
 install -m755 "${bin}" "${stage}/weechat-rs"
 prefix=${CRYPTO_PREFIX:?CRYPTO_PREFIX must name the release native libraries}
 mkdir -p "$stage/lib"
-for name in libotr.so.5 libgcrypt.so.20 libgpg-error.so.0; do
-    cp -L "$prefix/lib/$name" "$stage/lib/$name"
-    chmod u+w "$stage/lib/$name"
-    patchelf --set-rpath '$ORIGIN' "$stage/lib/$name"
+for library in libotr.so.5 libgcrypt.so.20 libgpg-error.so.0; do
+    cp -L "$prefix/lib/$library" "$stage/lib/$library"
+    chmod u+w "$stage/lib/$library"
+    patchelf --set-rpath '$ORIGIN' "$stage/lib/$library"
 done
 patchelf --set-rpath '$ORIGIN/lib' "$stage/weechat-rs"
 scripts/package-crypto-licenses.sh "$stage/licenses" "$prefix"
