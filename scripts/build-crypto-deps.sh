@@ -11,7 +11,8 @@ fi
 mkdir -p "$prefix_arg"
 prefix=$(cd "$prefix_arg" && pwd -P)
 stamp=.weechatrs-crypto-v2
-if [[ "$host" == *mingw* ]]; then stamp=.weechatrs-crypto-windows-v3; fi
+if [[ "$host" == *mingw* ]]; then stamp=.weechatrs-crypto-windows-v4; fi
+if [[ "$host" == *linux* ]]; then stamp=.weechatrs-crypto-linux-v3; fi
 if [ -f "$prefix/$stamp" ]; then exit 0; fi
 if [[ "$host" == *mingw* ]]; then
     command -v msgfmt >/dev/null || { echo "Install gettext (msgfmt) to build Windows crypto libraries" >&2; exit 1; }
@@ -27,6 +28,11 @@ export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
 export PKG_CONFIG_ALLOW_CROSS=1
 export CFLAGS="${CFLAGS:--O2 -fPIC}"
+if [[ "${CC:-}" == *zig* ]]; then
+    # Zig enables UBSan by default. These shared libraries must not depend on
+    # Zig's executable-only sanitizer runtime.
+    export CFLAGS="$CFLAGS -fno-sanitize=all"
+fi
 export CPPFLAGS="-I$prefix/include ${CPPFLAGS:-}"
 export LDFLAGS="-L$prefix/lib ${LDFLAGS:-}"
 export CC_FOR_BUILD=${CC_FOR_BUILD:-cc}
@@ -46,6 +52,12 @@ PY
     tar -xf "$cache/$archive" -C "$work"
     (
         cd "$work/$name"
+        if [[ "$host" == *mingw* ]] && [[ "$name" == libotr-* ]]; then
+            # libotr adds -fstack-protector-all to compilation, but omits it
+            # from the link. Include GCC's runtime statically in the DLL.
+            ssp=$(${CC:-cc} -print-file-name=libssp.a)
+            if [ -f "$ssp" ]; then export LIBS="${LIBS:-} $ssp"; fi
+        fi
         ./configure "${args[@]}" "$@" || { cat config.log >&2; exit 1; }
         make_args=(V=1)
         # Only the library is shipped. libotr's old Linux-only regression
