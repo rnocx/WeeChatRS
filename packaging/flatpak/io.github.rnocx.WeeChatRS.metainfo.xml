@@ -4,7 +4,7 @@
   <name>WeeChatRS</name>
   <summary>Chat on IRC through WeeChat, soju, ZNC or directly</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT OR Apache-2.0</project_license>
+  <project_license>AGPL-3.0-only</project_license>
   <developer id="io.github.rnocx">
     <name>rnocx</name>
   </developer>

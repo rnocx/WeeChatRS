@@ -4,6 +4,7 @@ RUN apt-get update && apt-get install -y \
     wget \
     xz-utils \
     pkg-config \
+    curl protobuf-compiler zip \
     && rm -rf /var/lib/apt/lists/*
 
 ENV LLVM_MINGW_VERSION=20260421
@@ -22,6 +23,8 @@ COPY . .
 
 RUN mkdir -p .cargo && printf '[target.aarch64-pc-windows-gnullvm]\nlinker = "aarch64-w64-mingw32-clang"\nar = "aarch64-w64-mingw32-ar"\n' > .cargo/config.toml
 
-RUN cargo build --release --jobs 2 --target aarch64-pc-windows-gnullvm 2>&1
+RUN CC=aarch64-w64-mingw32-clang scripts/build-crypto-deps.sh /opt/crypto aarch64-w64-mingw32
+ENV PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH=/opt/crypto/lib/pkgconfig
+RUN cargo build --locked --release --jobs 2 --features e2ee-otr,e2ee-signal --target aarch64-pc-windows-gnullvm 2>&1
 
-RUN cp target/aarch64-pc-windows-gnullvm/release/weechat-rs.exe /weechat-rs-windows-aarch64.exe
+RUN packaging/windows/package.sh target/aarch64-pc-windows-gnullvm/release/weechat-rs.exe /opt/crypto "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" /artifacts aarch64

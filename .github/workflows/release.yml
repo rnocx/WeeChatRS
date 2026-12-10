@@ -54,6 +54,8 @@ jobs:
         with:
           targets: ${{ matrix.arch }}-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
+      - name: Install crypto build and packaging tools
+        run: sudo apt-get update && sudo apt-get install -y pkg-config protobuf-compiler patchelf
       # zigbuild links against glibc 2.28, so the binary runs on any distro from
       # 2018 on; a plain cargo build would need the runner's newer glibc.
       - name: Install cargo-zigbuild
@@ -61,12 +63,29 @@ jobs:
           python3 -m venv ~/zigbuild
           ~/zigbuild/bin/pip install --quiet cargo-zigbuild==0.24.0 ziglang==0.16.0
           echo ~/zigbuild/bin >> "$GITHUB_PATH"
-      - run: cargo zigbuild --release --target ${{ matrix.arch }}-unknown-linux-gnu.2.28
+      - name: Build native OTR dependencies
+        run: |
+          CC="zig cc -target ${{ matrix.arch }}-linux-gnu.2.28" \
+            scripts/build-crypto-deps.sh "$PWD/target/crypto/${{ matrix.arch }}-unknown-linux-gnu" "${{ matrix.arch }}-unknown-linux-gnu"
+      - name: Test encryption engines
+        run: cargo test --locked -p chat-crypto --features signal
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/target/crypto/${{ matrix.arch }}-unknown-linux-gnu/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/crypto/${{ matrix.arch }}-unknown-linux-gnu/lib
+      - run: cargo zigbuild --locked --release --features e2ee-otr,e2ee-signal --target ${{ matrix.arch }}-unknown-linux-gnu.2.28
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/target/crypto/${{ matrix.arch }}-unknown-linux-gnu/lib/pkgconfig
       - name: Package
         run: |
           mkdir -p out
           packaging/linux/package.sh target/${{ matrix.arch }}-unknown-linux-gnu/release/weechat-rs \
             ${{ matrix.arch }} ${{ needs.version.outputs.version }} out
+        env:
+          CRYPTO_PREFIX: ${{ github.workspace }}/target/crypto/${{ matrix.arch }}-unknown-linux-gnu
+      - name: Test packaged crypto libraries
+        run: |
+          unzip -q "out/WeeChatRS-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}.zip" -d packaged
+          env -u LD_LIBRARY_PATH packaged/WeeChatRS-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}/weechat-rs --crypto-self-test
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
@@ -83,19 +102,28 @@ jobs:
       - name: Install MinGW
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 pkg-config protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --target x86_64-pc-windows-gnu
+      - name: Build Windows OTR libraries
+        run: CC=x86_64-w64-mingw32-gcc scripts/build-crypto-deps.sh "$PWD/target/crypto/x86_64-pc-windows-gnu" x86_64-w64-mingw32
+      - run: cargo build --locked --release --features e2ee-otr,e2ee-signal --target x86_64-pc-windows-gnu
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          PKG_CONFIG_ALLOW_CROSS: '1'
+          PKG_CONFIG_PATH: ${{ github.workspace }}/target/crypto/x86_64-pc-windows-gnu/lib/pkgconfig
       - name: Package
         run: |
           mkdir -p out
-          zip -j "out/WeeChatRS-${{ needs.version.outputs.version }}-windows-x86_64.zip" \
-            target/x86_64-pc-windows-gnu/release/weechat-rs.exe
+          packaging/windows/package.sh target/x86_64-pc-windows-gnu/release/weechat-rs.exe \
+            "$PWD/target/crypto/x86_64-pc-windows-gnu" "${{ needs.version.outputs.version }}" out
+      - name: Test packaged Windows encryption under Wine
+        run: |
+          sudo apt-get install -y wine64 xvfb
+          unzip -q "out/WeeChatRS-${{ needs.version.outputs.version }}-windows-x86_64.zip" -d packaged
+          WINEDEBUG=-all xvfb-run -a wine packaged/weechat-rs.exe --crypto-self-test
       - uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64
@@ -111,7 +139,9 @@ jobs:
         with:
           targets: x86_64-apple-darwin, aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      - run: brew install protobuf pkg-config
       - run: ./build-macos.sh --dmg
+      - run: dist/macos/WeeChatRS.app/Contents/MacOS/weechat-rs --crypto-self-test
       - uses: actions/upload-artifact@v7
         with:
           name: macos-universal

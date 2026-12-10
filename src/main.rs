@@ -31,6 +31,12 @@ fn app_id() -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|arg|arg=="--crypto-self-test") {
+        match chat_crypto::self_test::run() {
+            Ok(())=>{println!("{{\"version\":\"{}\",\"otr\":true,\"signal\":true}}",env!("CARGO_PKG_VERSION"));std::process::exit(0);}
+            Err(error)=>{eprintln!("Encryption self-test failed: {error}");std::process::exit(1);}
+        }
+    }
     // Before the async runtime starts its threads: this edits the environment.
     #[cfg(target_os = "linux")]
     desktop_integration::use_x11_on_gnome_wayland();

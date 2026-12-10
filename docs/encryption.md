@@ -36,11 +36,13 @@ in `crates/chat-crypto/LICENSE-libsignal-AGPL-3.0`. The surrounding integration
 source retains this repository's MIT/Apache license. The OTR C adapter is adapted
 from Irkki under the included `LICENSE-Irkki`; libotr is dynamically linked.
 
-Local OTR builds require a POSIX libotr installation. The existing universal
-macOS, Windows and Linux packaging scripts have **not** been changed to bundle
-these libraries or enable either local feature. Cross-platform release packaging
-needs its own target-architecture libraries and validation. Signal-only builds
-do not depend on libotr.
+Official 0.9.7 release packages enable both local engines. The release builds
+compile pinned libotr, libgcrypt and libgpg-error shared libraries for each target
+and bundle them with licenses and source links. macOS packages include universal
+libraries; Linux packages use a relative library search path; Windows packages
+include the DLLs beside the executable. Flatpak installs the libraries inside its
+sandbox. A plain `cargo build` still leaves local engines opt-in. Signal-only
+source builds do not depend on libotr.
 
 ## WeeChat relay
 

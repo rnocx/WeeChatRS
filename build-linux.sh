@@ -48,7 +48,7 @@ install_hint() {
 
 check_deps() {
     local missing=()
-    for tool in perl make zip; do
+    for tool in perl make zip curl pkg-config protoc patchelf; do
         command -v "$tool" >/dev/null || missing+=("$tool")
     done
     # Rust's build scripts are compiled for this machine with its C compiler.
@@ -106,8 +106,11 @@ for arch in "${ARCHES[@]}"; do
     target="${arch}-unknown-linux-gnu"
     echo "==> Building ${arch} (glibc ${GLIBC})..."
     rustup target add "${target}" >/dev/null
-    cargo zigbuild --release --target "${target}.${GLIBC}"
-    packaging/linux/package.sh "${TARGET_DIR}/${target}/release/weechat-rs" "${arch}" "${VERSION}" "${OUT_DIR}"
+    prefix="$PWD/${TARGET_DIR}/crypto/${target}"
+    CC="zig cc -target ${arch}-linux-gnu.${GLIBC}" scripts/build-crypto-deps.sh "$prefix" "$target"
+    PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+        cargo zigbuild --locked --release --features e2ee-otr,e2ee-signal --target "${target}.${GLIBC}"
+    CRYPTO_PREFIX="$prefix" packaging/linux/package.sh "${TARGET_DIR}/${target}/release/weechat-rs" "${arch}" "${VERSION}" "${OUT_DIR}"
 done
 
 echo ""

@@ -15,6 +15,47 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#include <errno.h>
+#define fsync _commit
+static wchar_t *wide_path(const char *path) {
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,NULL,0);
+    if(!n) {errno=EINVAL;return NULL;}
+    wchar_t *out=malloc((size_t)n*sizeof(*out));
+    if(!out) {errno=ENOMEM;return NULL;}
+    if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,out,n)) {free(out);errno=EINVAL;return NULL;}
+    return out;
+}
+static int native_open(const char *path,int flags,int mode) {
+    wchar_t *p=wide_path(path);if(!p)return -1;
+    int fd=_wopen(p,flags|_O_BINARY,mode);free(p);return fd;
+}
+static int native_access(const char *path,int mode) {
+    wchar_t *p=wide_path(path);if(!p)return -1;
+    int result=_waccess(p,mode);free(p);return result;
+}
+static int native_unlink(const char *path) {
+    wchar_t *p=wide_path(path);if(!p)return -1;
+    int result=_wunlink(p);free(p);return result;
+}
+static FILE *native_read(const char *path) {
+    wchar_t *p=wide_path(path);if(!p)return NULL;
+    FILE *f=_wfopen(p,L"rb");free(p);return f;
+}
+static int native_replace(const char *from,const char *to) {
+    wchar_t *a=wide_path(from),*b=wide_path(to);
+    int result=a && b && MoveFileExW(a,b,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)?0:-1;
+    free(a);free(b);return result;
+}
+#else
+#define native_open open
+#define native_access access
+#define native_unlink unlink
+#define native_replace rename
+static FILE *native_read(const char *path) {return fopen(path,"rb");}
+#endif
 #include <libotr/proto.h>
 #include <libotr/message.h>
 #include <libotr/privkey.h>
@@ -104,16 +145,16 @@ static int save(irkki_otr *o,const char *name,int kind) {
         free(dest);
         return -1;
     }
-    int fd=open(tmp,O_CREAT|O_EXCL|O_RDWR,0600);
+    int fd=native_open(tmp,O_CREAT|O_EXCL|O_RDWR,0600);
     if(fd<0) {
         free(tmp);
         free(dest);
         return -1;
     }
-    FILE *f=fdopen(fd,"w+");
+    FILE *f=fdopen(fd,"w+b");
     if(!f) {
         close(fd);
-        unlink(tmp);
+        native_unlink(tmp);
         free(tmp);
         free(dest);
         return -1;
@@ -125,8 +166,8 @@ static int save(irkki_otr *o,const char *name,int kind) {
     int bad=err!=0;
     if(fflush(f)!=0 || fsync(fd)!=0)bad=1;
     if(fclose(f)!=0)bad=1;
-    if(!bad && rename(tmp,dest)!=0)bad=1;
-    if(bad)unlink(tmp);
+    if(!bad && native_replace(tmp,dest)!=0)bad=1;
+    if(bad)native_unlink(tmp);
     free(tmp);
     free(dest);
     return bad?-1:0;
@@ -291,11 +332,17 @@ irkki_otr *irkki_otr_new(const char *dir,const char *nick) {
         return NULL;
     }
     int bad=0;
-    if(access(key,F_OK)==0)bad=otrl_privkey_read(o->us,key)!=0;
+    if(native_access(key,F_OK)==0) {
+        FILE *f=native_read(key);bad=!f || otrl_privkey_read_FILEp(o->us,f)!=0;if(f)fclose(f);
+    }
     else bad=save(o,"keys",0)!=0;
     if(!bad && !otrl_privkey_find(o->us,account,protocol))bad=1;
-    if(!bad && access(fp,F_OK)==0)bad=otrl_privkey_read_fingerprints(o->us,fp,NULL,NULL)!=0;
-    if(!bad && access(it,F_OK)==0)bad=otrl_instag_read(o->us,it)!=0;
+    if(!bad && native_access(fp,F_OK)==0) {
+        FILE *f=native_read(fp);bad=!f || otrl_privkey_read_fingerprints_FILEp(o->us,f,NULL,NULL)!=0;if(f)fclose(f);
+    }
+    if(!bad && native_access(it,F_OK)==0) {
+        FILE *f=native_read(it);bad=!f || otrl_instag_read_FILEp(o->us,f)!=0;if(f)fclose(f);
+    }
     free(key);
     free(fp);
     free(it);
@@ -406,8 +453,10 @@ int irkki_otr_run(irkki_otr *o,const char *op,const char *peer,const char *text,
             s->asked=0;
             if(separator==text)otrl_message_initiate_smp(o->us,&ops,o,ctx,(const unsigned char*)separator+1,strlen(separator+1));
             else {
-                char *question=strndup(text,(size_t)(separator-text));
+                size_t question_len=(size_t)(separator-text);
+                char *question=malloc(question_len+1);
                 if(!question) {fail(o,"Cannot allocate SMP question");return 1;}
+                memcpy(question,text,question_len);question[question_len]=0;
                 otrl_message_initiate_smp_q(o->us,&ops,o,ctx,question,(const unsigned char*)separator+1,strlen(separator+1));
                 free(question);
             }

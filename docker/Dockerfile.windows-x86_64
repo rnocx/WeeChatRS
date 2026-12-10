@@ -4,6 +4,7 @@ RUN apt-get update && apt-get install -y \
     gcc-mingw-w64-x86-64 \
     binutils-mingw-w64-x86-64 \
     pkg-config \
+    curl protobuf-compiler zip \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add x86_64-pc-windows-gnu
@@ -13,6 +14,8 @@ COPY . .
 
 RUN mkdir -p .cargo && printf '[target.x86_64-pc-windows-gnu]\nlinker = "x86_64-w64-mingw32-gcc"\n' > .cargo/config.toml
 
-RUN cargo build --release --jobs 2 --target x86_64-pc-windows-gnu 2>&1
+RUN CC=x86_64-w64-mingw32-gcc scripts/build-crypto-deps.sh /opt/crypto x86_64-w64-mingw32
+ENV PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH=/opt/crypto/lib/pkgconfig
+RUN cargo build --locked --release --jobs 2 --features e2ee-otr,e2ee-signal --target x86_64-pc-windows-gnu 2>&1
 
-RUN cp target/x86_64-pc-windows-gnu/release/weechat-rs.exe /weechat-rs-windows-x86_64.exe
+RUN packaging/windows/package.sh target/x86_64-pc-windows-gnu/release/weechat-rs.exe /opt/crypto "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" /artifacts

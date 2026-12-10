@@ -50,25 +50,25 @@ build_in_container() {
     "${engine}" build --pull -f "docker/Dockerfile.windows-${ARCH}" -t "${image}" .
     local cid
     cid=$("${engine}" create "${image}" /bin/true)
-    "${engine}" cp "${cid}:/weechat-rs-windows-${ARCH}.exe" "${EXE}"
+    "${engine}" cp "${cid}:/artifacts/." "${OUT_DIR}/"
     "${engine}" rm "${cid}" > /dev/null
 }
 
 if [ "${ARCH}" = "x86_64" ] && command -v x86_64-w64-mingw32-gcc >/dev/null; then
     echo "==> Building x86_64 with the MinGW cross-compiler..."
     rustup target add x86_64-pc-windows-gnu >/dev/null
+    prefix="$PWD/${TARGET_DIR}/crypto/x86_64-pc-windows-gnu"
+    CC=x86_64-w64-mingw32-gcc scripts/build-crypto-deps.sh "$prefix" x86_64-w64-mingw32
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-        cargo build --release --target x86_64-pc-windows-gnu
-    cp "${TARGET_DIR}/x86_64-pc-windows-gnu/release/weechat-rs.exe" "${EXE}"
+        PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+        cargo build --locked --release --features e2ee-otr,e2ee-signal --target x86_64-pc-windows-gnu
+    packaging/windows/package.sh "${TARGET_DIR}/x86_64-pc-windows-gnu/release/weechat-rs.exe" "$prefix" "$VERSION" "$OUT_DIR"
 else
     build_in_container
 fi
 
 # The same zip the release workflow makes, with weechat-rs.exe in it.
 ZIP="${OUT_DIR}/WeeChatRS-${VERSION}-windows-${ARCH}.zip"
-rm -f "${ZIP}"
-zip -qj "${ZIP}" "${EXE}"
-rm -f "${EXE}"
 
 echo ""
 echo "==> Done: ${ZIP}"

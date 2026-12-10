@@ -215,6 +215,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines, [BUILDING.md](BUILDING.md
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Copyright (c) 2026 rnocx. Releases up to 0.9.3 were published under MIT.
 
+Starting with 0.9.7, official release binaries include Signal Protocol and are
+distributed under [AGPL-3.0](crates/chat-crypto/LICENSE-libsignal-AGPL-3.0), the license
+of libsignal. The original source files retain their MIT/Apache licenses. Release
+packages include third-party licenses and corresponding-source links.
+
 The bundled fonts are under the SIL Open Font License (Cascadia Code, Fira Code, JetBrains Mono) and MIT (Phosphor icons). Their licenses are in `assets/fonts`. The bundled color themes in `assets/themes`, except Darkweb, come from [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) in Ghostty's format (MIT, see `assets/themes/LICENSE`). Each theme belongs to its author.
 
 ---

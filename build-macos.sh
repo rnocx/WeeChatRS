@@ -7,15 +7,25 @@ BUNDLE="${APP_NAME}.app"
 ASSETS_DIR="assets"
 OUT_DIR="dist/macos"
 VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+CRYPTO_DEP_ROOT="${CRYPTO_DEP_ROOT:-$PWD/target/crypto}"
+command -v protoc >/dev/null || { echo "Install protobuf (protoc) before building" >&2; exit 1; }
+for pair in 'x86_64 x86_64' 'aarch64 arm64'; do
+    read -r rust_arch cc_arch <<< "$pair"
+    echo "==> Building OTR libraries for ${rust_arch}..."
+    CC=clang CFLAGS="-O2 -fPIC -arch ${cc_arch} -mmacosx-version-min=11.0" \
+        scripts/build-crypto-deps.sh "${CRYPTO_DEP_ROOT}/${rust_arch}-apple-darwin" "${rust_arch}-apple-darwin"
+done
 
 echo "==> Installing targets..."
 rustup target add x86_64-apple-darwin aarch64-apple-darwin
 
 echo "==> Building x86_64..."
-cargo build --release --target x86_64-apple-darwin
+PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH="${CRYPTO_DEP_ROOT}/x86_64-apple-darwin/lib/pkgconfig" \
+    cargo build --locked --release --features e2ee-otr,e2ee-signal --target x86_64-apple-darwin
 
 echo "==> Building aarch64..."
-cargo build --release --target aarch64-apple-darwin
+PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH="${CRYPTO_DEP_ROOT}/aarch64-apple-darwin/lib/pkgconfig" \
+    cargo build --locked --release --features e2ee-otr,e2ee-signal --target aarch64-apple-darwin
 
 echo "==> Creating universal binary..."
 mkdir -p "${OUT_DIR}"
@@ -31,6 +41,27 @@ mkdir -p "${OUT_DIR}/${BUNDLE}/Contents/Resources"
 
 cp "${OUT_DIR}/${BINARY_NAME}-universal" "${OUT_DIR}/${BUNDLE}/Contents/MacOS/${BINARY_NAME}"
 cp "${ASSETS_DIR}/icon.icns" "${OUT_DIR}/${BUNDLE}/Contents/Resources/${APP_NAME}.icns"
+frameworks="${OUT_DIR}/${BUNDLE}/Contents/Frameworks"
+mkdir -p "$frameworks"
+for name in libotr.5.dylib libgcrypt.20.dylib libgpg-error.0.dylib; do
+    lipo -create "${CRYPTO_DEP_ROOT}/x86_64-apple-darwin/lib/$name" \
+        "${CRYPTO_DEP_ROOT}/aarch64-apple-darwin/lib/$name" -output "$frameworks/$name"
+    chmod u+w "$frameworks/$name"
+    install_name_tool -id "@rpath/$name" "$frameworks/$name"
+done
+for binary in "${OUT_DIR}/${BUNDLE}/Contents/MacOS/${BINARY_NAME}" "$frameworks/"*.dylib; do
+    for arch in x86_64 aarch64; do
+        for name in libotr.5.dylib libgcrypt.20.dylib libgpg-error.0.dylib; do
+            install_name_tool -change "${CRYPTO_DEP_ROOT}/${arch}-apple-darwin/lib/$name" \
+                "@executable_path/../Frameworks/$name" "$binary"
+        done
+    done
+done
+scripts/package-crypto-licenses.sh "${OUT_DIR}/${BUNDLE}/Contents/Resources/licenses" "${CRYPTO_DEP_ROOT}/aarch64-apple-darwin"
+# Reject references to this build machine before signing or creating an image.
+if otool -L "${OUT_DIR}/${BUNDLE}/Contents/MacOS/${BINARY_NAME}" "$frameworks/"*.dylib | grep -E '/(opt/homebrew|usr/local|Users|home)/.*lib(otr|gcrypt|gpg-error)'; then
+    echo "Unbundled native crypto dependency" >&2; exit 1
+fi
 
 cat > "${OUT_DIR}/${BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -66,6 +97,7 @@ EOF
 chmod +x "${OUT_DIR}/${BUNDLE}/Contents/MacOS/${BINARY_NAME}"
 
 echo "==> Signing .app bundle (ad-hoc)..."
+for library in "$frameworks/"*.dylib; do codesign --force --sign - "$library"; done
 codesign --force --deep --sign - "${OUT_DIR}/${BUNDLE}"
 
 # Re-register so Finder, the Dock and Notification Center pick up a changed icon.

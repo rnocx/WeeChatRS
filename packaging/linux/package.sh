@@ -17,6 +17,22 @@ stage="${out_dir}/${name}"
 rm -rf "${stage}" "${stage}.zip"
 mkdir -p "${stage}/icons/256x256" "${stage}/icons/512x512"
 install -m755 "${bin}" "${stage}/weechat-rs"
+prefix=${CRYPTO_PREFIX:?CRYPTO_PREFIX must name the release native libraries}
+mkdir -p "$stage/lib"
+for name in libotr.so.5 libgcrypt.so.20 libgpg-error.so.0; do
+    cp -L "$prefix/lib/$name" "$stage/lib/$name"
+    chmod u+w "$stage/lib/$name"
+    patchelf --set-rpath '$ORIGIN' "$stage/lib/$name"
+done
+patchelf --set-rpath '$ORIGIN/lib' "$stage/weechat-rs"
+scripts/package-crypto-licenses.sh "$stage/licenses" "$prefix"
+# Resolve against the packaged copies, without the build environment helping.
+env -u LD_LIBRARY_PATH ldd "$stage/weechat-rs" > "$stage/dependencies.txt"
+if grep -q 'not found' "$stage/dependencies.txt"; then cat "$stage/dependencies.txt"; exit 1; fi
+if grep -E 'libotr|libgcrypt|libgpg-error' "$stage/dependencies.txt" | grep -v "$stage/lib/"; then
+    echo "Crypto libraries resolved outside the package" >&2; exit 1
+fi
+rm "$stage/dependencies.txt"
 install -m644 packaging/linux/weechatrs.desktop "${stage}/"
 install -m755 packaging/linux/install.sh "${stage}/"
 install -m644 assets/icon.iconset/icon_256x256.png "${stage}/icons/256x256/weechatrs.png"

@@ -2,6 +2,7 @@
 //! and, with `signal`, Signal's pinned Rust implementation. No network or UI access.
 #[cfg(any(feature = "signal", test))]
 mod framing;
+pub mod self_test;
 #[cfg(feature = "otr")]
 mod otr;
 #[cfg(feature = "signal")]

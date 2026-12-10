@@ -4,6 +4,10 @@ version = "0.9.7"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+[workspace]
+members = ["crates/chat-crypto"]
+resolver = "2"
+
 [features]
 default = []
 e2ee-otr = ["chat-crypto/otr"]
