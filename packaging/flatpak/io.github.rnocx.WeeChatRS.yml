@@ -46,6 +46,8 @@ modules:
   - name: libotr
     buildsystem: autotools
     config-opts: [--disable-static, --with-libgcrypt-prefix=/app]
+    make-args: [SUBDIRS=src]
+    make-install-args: [SUBDIRS=src]
     post-install:
       - install -Dm644 COPYING.LIB /app/share/weechatrs-crypto-licenses/libotr-4.1.1-LGPL.txt
     sources:

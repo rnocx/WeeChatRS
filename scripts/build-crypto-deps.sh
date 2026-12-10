@@ -37,22 +37,25 @@ build() {
     if [ ! -f "$cache/$archive" ]; then curl --fail --location --retry 3 "$url" -o "$cache/$archive"; fi
     python3 - "$cache/$archive" "$sha" <<'PY'
 import hashlib,sys
-with open(sys.argv[1],'rb') as f: actual=hashlib.file_digest(f,'sha256').hexdigest()
+with open(sys.argv[1],'rb') as f: actual=hashlib.sha256(f.read()).hexdigest()
 if actual != sys.argv[2]: raise SystemExit('Native dependency checksum mismatch: '+sys.argv[1])
 PY
     tar -xf "$cache/$archive" -C "$work"
     (
         cd "$work/$name"
         ./configure "${args[@]}" "$@"
-        make_override=
+        make_args=(V=1)
+        # Only the library is shipped. libotr's old Linux-only regression
+        # executable does not build with modern socket headers.
+        if [[ "$name" == libotr-* ]]; then make_args+=(SUBDIRS=src); fi
         if [[ "$host" == *mingw* ]] && [[ "$name" == libotr-* ]]; then
             # libotr 4.1.1 predates the required Windows libtool flag. Without
             # it libtool silently substitutes a static archive for the DLL.
             flags=$(sed -n 's/^libotr_la_LDFLAGS = //p' src/Makefile)
-            make_override="libotr_la_LDFLAGS=-no-undefined $flags"
+            make_args+=("libotr_la_LDFLAGS=-no-undefined $flags")
         fi
-        make -j"${CRYPTO_BUILD_JOBS:-2}" ${make_override:+"$make_override"}
-        make install ${make_override:+"$make_override"}
+        make -j"${CRYPTO_BUILD_JOBS:-2}" "${make_args[@]}"
+        make install "${make_args[@]}"
         cp COPYING.LIB "$prefix/share/weechatrs-crypto-licenses/$name-LGPL.txt"
         for notice in AUTHORS LICENSES; do
             if [ -f "$notice" ]; then cp "$notice" "$prefix/share/weechatrs-crypto-licenses/$name-$notice.txt"; fi
