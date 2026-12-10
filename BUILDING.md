@@ -208,3 +208,9 @@ xcrun stapler staple dist/macos/WeeChatRS.app
 
 Then build the DMG from the signed app, and sign, notarize and staple the DMG the
 same way. Finish with `shasum -a 256` over the files for `SHA256SUMS`.
+
+## Optional private-message encryption
+
+Use `--features e2ee-otr,e2ee-signal` to build both local protocol engines.
+Dependencies, licensing, commands and packaging limitations are described in
+[encryption.md](docs/encryption.md). WeeChat native OTR delegation works in ordinary builds.

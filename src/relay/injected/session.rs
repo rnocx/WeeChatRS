@@ -889,6 +889,25 @@ impl State {
             // The server's own lines: the channel list we asked for, ELIST, and the
             // replies to a bare /topic.
             "raw" => {
+                // Injected omits encryption frames from ordinary message events.
+                // Recover them from the raw IRC event, keeping protocol processing
+                // on the common encryption worker. Normal messages use their event.
+                if let Some(msg)=crate::relay::irc::parser::IrcMessage::parse(string(&v,"line")) {
+                    if msg.command=="PRIVMSG" {
+                        if let (Some(target),Some(text),Some(who))=(msg.param(0),msg.param(1),msg.nick()) {
+                            if chat_crypto::is_frame(text) {
+                                let own=self.nicks.get(&server).cloned().unwrap_or_default();
+                                if !own.is_empty() && casefold(target)==casefold(&own) && casefold(who)!=casefold(&own) {
+                                    let id=self.open(&server,who);
+                                    let stamp=v.get("timestamp").cloned().or_else(||msg.tag("time").map(|s|json!(s))).unwrap_or_else(||json!(Utc::now().timestamp_millis()));
+                                    let line=self.line(&id,&json!({"nick":who,"message":text,"timestamp":stamp}),false).notifying(true);
+                                    self.emit(BackendEvent::LineAdded{buffer_id:id,line});
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 let params: Vec<&str> = v["params"].as_array().map(|p| p.iter().filter_map(Value::as_str).map(str::trim_end).collect()).unwrap_or_default();
                 let command = string(&v, "command");
                 if command == "005" {
@@ -955,6 +974,9 @@ impl State {
                 }
             }
             "message" | "notice" => {
+                // The raw event is authoritative for protocol traffic: otherwise a
+                // server emitting both would advance a ratchet twice.
+                if chat_crypto::is_frame(string(&v,"message")) {return;}
                 let notice = name == "notice";
                 let target = string(&v, if notice { "target" } else { "channel" });
                 let who = string(&v, "nick");
@@ -1373,6 +1395,17 @@ pub(super) fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn encryption_frames_use_raw_events_once_and_only_when_addressed_to_us() {
+        let(mut s,mut rx)=state();drain(&mut rx);
+        let stamp=Utc::now().timestamp_millis();
+        s.event("raw",json!({"serverId":"net","line":":bob!b@h PRIVMSG alice :?OTRv3?","timestamp":stamp}));
+        let events=drain(&mut rx);
+        assert_eq!(events.iter().filter(|e|matches!(e,BackendEvent::LineAdded{line,..} if line.plain_message=="?OTRv3?")).count(),1);
+        s.event("message",json!({"serverId":"net","nick":"bob","channel":"alice","message":"?OTRv3?","timestamp":stamp}));
+        s.event("raw",json!({"serverId":"net","line":":bob!b@h PRIVMSG #chat :?OTRv3?","timestamp":stamp}));
+        assert!(!drain(&mut rx).iter().any(|e|matches!(e,BackendEvent::LineAdded{line,..} if line.plain_message=="?OTRv3?")));
+    }
     fn state() -> (State, mpsc::UnboundedReceiver<BackendEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (

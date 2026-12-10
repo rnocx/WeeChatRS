@@ -2072,6 +2072,7 @@ impl WeeChatApp {
         self.connections.retain(|c| c.prefix != prefix);
 
         let (per_conn_tx, per_conn_rx) = mpsc::unbounded_channel::<BackendEvent>();
+        let (backend_tx, backend_rx) = mpsc::unbounded_channel::<BackendEvent>();
         let relay_port = profile.port.parse::<u16>().unwrap_or(if profile.backend_type == BackendType::Injected { 443 } else { 9001 });
 
         // Cache the relay password for this session so future connects skip the prompt.
@@ -2142,7 +2143,7 @@ impl WeeChatApp {
                         token: password.clone(),
                         use_ssl: profile.use_ssl,
                         auto_reconnect: effective_auto_reconnect,
-                    }, per_conn_tx.clone(), ctx.clone()))
+                    }, backend_tx.clone(), ctx.clone()))
             }
 
             BackendType::Soju => {
@@ -2165,7 +2166,7 @@ impl WeeChatApp {
                     list_networks: true,
                     sasl_optional: profile.sasl_optional,
                 };
-                Box::new(crate::relay::irc::IrcClient::new(config, per_conn_tx.clone(), ctx.clone()))
+                Box::new(crate::relay::irc::IrcClient::new(config, backend_tx.clone(), ctx.clone()))
             }
             BackendType::WeeChat => {
                 let config = WeeChatConfig {
@@ -2178,9 +2179,23 @@ impl WeeChatApp {
                     auto_reconnect: effective_auto_reconnect,
                     totp: self.pending_totp.remove(&prefix),
                 };
-                Box::new(WeeChatClient::new(config, per_conn_tx.clone(), ctx.clone()))
+                Box::new(WeeChatClient::new(config, backend_tx.clone(), ctx.clone()))
             }
         };
+        if profile.backend_type == BackendType::WeeChat {
+            let tx=per_conn_tx.clone();
+            tokio::spawn(async move {
+                let mut rx=backend_rx;
+                while let Some(event)=rx.recv().await {if tx.send(event).is_err(){break}}
+            });
+        } else {
+            let identity=serde_json::to_string(&(
+                &profile.label,&profile.host,&profile.port,&profile.username,&profile.sasl_username,&profile.nick,
+                if profile.backend_type==BackendType::Injected {crate::relay::encryption::digest(&password)}else{String::new()},
+                format!("{:?}",profile.backend_type),
+            )).unwrap_or_default();
+            client=Box::new(crate::relay::encryption::EncryptedClient::new(client,backend_rx,per_conn_tx.clone(),ctx.clone(),&identity,profile.nick.clone()));
+        }
         if ssh_tunnel_error.is_none() {
             client.connect();
         }

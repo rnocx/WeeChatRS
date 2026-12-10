@@ -323,20 +323,22 @@ impl WeeChatApp {
         if self.input_text.is_empty() { return; }
         let msg = self.input_text.clone();
         if let Some(commands) = self.alias_commands(&msg) {
+            let sensitive=commands.iter().any(|c|chat_crypto::is_sensitive_command(c));
             for command in commands {
                 self.send_input(command, false);
             }
+            if !sensitive {self.record_history(msg);}
         } else {
             self.send_input(msg, true);
             return;
         }
-        self.record_history(msg);
         self.input_text.clear();
         self.completion = None;
         self.history_index = None;
     }
 
     fn record_history(&mut self, msg: String) {
+        if chat_crypto::is_sensitive_command(&msg) {return;}
         if self.command_history.back().map(|s| s.as_str()) != Some(&msg) {
             self.command_history.push_back(msg);
             if self.command_history.len() > 100 {
@@ -540,7 +542,7 @@ fn opens_scripts(command: &str) -> bool {
 }
 
 /// Commands this client handles itself (see `send_current_message`).
-const LOCAL_COMMANDS: &[&str] = &["mentions", "np", "paste", "share", "sysinfo"];
+const LOCAL_COMMANDS: &[&str] = &["mentions", "np", "otr", "paste", "share", "signal", "sysinfo"];
 
 /// The input line's id, so its focus and cursor can be found.
 pub(crate) fn input_id() -> egui::Id {

@@ -13,7 +13,7 @@ use tokio_tungstenite::{
 };
 use url::Url;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::Duration;
 
 // ── Internal command channel ──────────────────────────────────────────────────
@@ -126,6 +126,8 @@ pub struct WeeChatClient {
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
     /// Tracks whether the task has signalled Connected at least once.
     connected: Arc<AtomicBool>,
+    /// 0: probing, 1: native OTR config present, 2: unavailable.
+    native_otr: Arc<AtomicU8>,
 }
 
 impl WeeChatClient {
@@ -141,6 +143,7 @@ impl WeeChatClient {
             ctx,
             cmd_tx,
             connected: Arc::new(AtomicBool::new(false)),
+            native_otr: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -186,6 +189,8 @@ impl BackendClient for WeeChatClient {
         let event_tx = self.event_tx.clone();
         let ctx = self.ctx.clone();
         let connected = Arc::clone(&self.connected);
+        let native_otr = Arc::clone(&self.native_otr);
+        native_otr.store(0, Ordering::Relaxed);
 
         macro_rules! send {
             ($ev:expr) => {{
@@ -307,6 +312,7 @@ impl BackendClient for WeeChatClient {
 
                 match wait!(connect_async_tls_with_config(request, None, false, connector)) {
                     Ok((ws_stream, _)) => {
+                        native_otr.store(0, Ordering::Relaxed);
                         connected.store(true, Ordering::Relaxed);
                         send!(BackendEvent::Connected);
                         backoff = Duration::from_secs(1);
@@ -349,6 +355,12 @@ impl BackendClient for WeeChatClient {
                                         // sends. It holds message text.
                                         log::trace!("received {}", text.chars().take(600).collect::<String>());
                                         if let Ok(resp) = serde_json::from_str::<WeeChatResponse>(&text) {
+                                            if resp.request_id.as_deref()==Some("_native_otr") {
+                                                let available=resp.code==Some(200) && resp.body.as_ref().and_then(|b|b.get("name")).and_then(|n|n.as_str())==Some("otr.look.bar_prefix");
+                                                native_otr.store(if available {1}else{2},Ordering::Relaxed);
+                                                send!(BackendEvent::ConnLog(if available {"Native WeeChat OTR detected; /otr is handled on WeeChat".into()}else{"Native WeeChat OTR unavailable; load the development branch's otr plugin".into()}));
+                                                continue;
+                                            }
                                             // WeeChatResponse → BackendEvent translation happens
                                             // inside event_handler (still on WeeChatApp).
                                             // For now we tunnel the raw response through a
@@ -506,9 +518,23 @@ impl BackendClient for WeeChatClient {
 
     fn send_message(&self, buffer_id: &str, text: &str) {
         let Ok(id) = buffer_id.parse::<i64>() else { return };
+        if text.split_whitespace().next().is_some_and(|c|c.eq_ignore_ascii_case("/otr") || c.eq_ignore_ascii_case("/signal")) {
+            let words=text.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+            let error=if words.first().is_some_and(|w|w=="/signal") || words==["/otr","start","signal"] {
+                Some("Signal runs locally on IRC, soju and Injected connections; WeeChat relay delegates OTR to WeeChat")
+            }else {match self.native_otr.load(Ordering::Relaxed) {
+                1=>None,
+                0=>Some("Native OTR capability is still being checked; retry shortly"),
+                _=>Some("Native OTR is unavailable. Use WeeChat main development with the otr plugin loaded"),
+            }};
+            if let Some(error)=error {
+                let _=self.event_tx.send(BackendEvent::LineAdded{buffer_id:buffer_id.into(),line:Line::new(String::new(),chrono::Utc::now(),"=crypto=".into(),error.into(),true,false)});self.ctx.request_repaint();return;
+            }
+        }
         if !self.is_connected() {
             // It would be dropped while the connection is retried: say so in the log.
-            let _ = self.event_tx.send(BackendEvent::ConnLog(format!("Not connected, so this was not sent: {}", one_line(text).chars().take(80).collect::<String>())));
+            let shown=if chat_crypto::is_sensitive_command(text) {"[SMP authentication command]".into()}else{one_line(text).chars().take(80).collect::<String>()};
+            let _ = self.event_tx.send(BackendEvent::ConnLog(format!("Not connected, so this was not sent: {}", shown)));
             self.ctx.request_repaint();
             return;
         }
@@ -594,6 +620,8 @@ impl BackendClient for WeeChatClient {
 
     fn fetch_version(&self) {
         self.send_api("GET /api/version", Some("_version"), None);
+        self.native_otr.store(0,Ordering::Relaxed);
+        self.send_api("GET /api/options/otr.look.bar_prefix",Some("_native_otr"),None);
     }
 
     fn fetch_hotlist(&self) {
@@ -630,6 +658,58 @@ impl BackendClient for WeeChatClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnected_smp_commands_never_log_the_secret() {
+        let config=WeeChatConfig{host:"127.0.0.1".into(),port:9001,password:String::new(),use_ssl:false,accept_invalid_certs:false,tunnel_port:None,auto_reconnect:false,totp:None};
+        let(tx,mut rx)=mpsc::unbounded_channel();
+        let client=WeeChatClient::new(config,tx,EguiContext::default());
+        client.native_otr.store(1,Ordering::Relaxed);
+        client.send_message("42","/otr smp ask \"question\" never-log-this-secret");
+        let BackendEvent::ConnLog(text)=rx.try_recv().unwrap() else {panic!("missing connection notice")};
+        assert!(text.contains("[SMP authentication command]"));
+        assert!(!text.contains("never-log-this-secret"));
+    }
+
+    #[tokio::test]
+    async fn native_otr_is_probed_before_commands_are_delegated() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request,Response};
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port=listener.local_addr().unwrap().port();
+        let server=tokio::spawn(async move {
+            let(sock,_)=listener.accept().await.unwrap();
+            let mut ws=tokio_tungstenite::accept_hdr_async(sock,|_:&Request,mut response:Response| {
+                response.headers_mut().insert("Sec-WebSocket-Protocol","api.weechat".parse().unwrap());Ok(response)
+            }).await.unwrap();
+            while let Some(Ok(message))=ws.next().await {
+                match message {
+                    Message::Text(text)=>{
+                        let q:serde_json::Value=serde_json::from_str(&text).unwrap();
+                        if q["request_id"]=="_native_otr" {
+                            assert_eq!(q["request"],"GET /api/options/otr.look.bar_prefix");
+                            ws.send(Message::Text(json!({"request_id":"_native_otr","code":200,"body":{"name":"otr.look.bar_prefix","value":"OTR:"}}).to_string())).await.unwrap();
+                        } else if q["request"]=="POST /api/input" {return q["body"]["command"].as_str().unwrap().to_string()}
+                    }
+                    Message::Ping(p)=>{ws.send(Message::Pong(p)).await.unwrap();}
+                    _=>{},
+                }
+            }
+            panic!("No native OTR command received")
+        });
+        let config=WeeChatConfig{host:"127.0.0.1".into(),port,password:"x".into(),use_ssl:false,accept_invalid_certs:false,tunnel_port:None,auto_reconnect:false,totp:None};
+        let(tx,mut rx)=mpsc::unbounded_channel();let mut client=WeeChatClient::new(config,tx,EguiContext::default());
+        client.connect();
+        tokio::time::timeout(Duration::from_secs(5),async {
+            while !matches!(rx.recv().await,Some(BackendEvent::Connected)) {}
+            client.send_message("42","/otr start");
+            assert!(matches!(rx.recv().await,Some(BackendEvent::LineAdded{..})));
+            client.fetch_version();
+            loop {if matches!(rx.recv().await,Some(BackendEvent::ConnLog(ref text)) if text.starts_with("Native WeeChat OTR detected")){break}}
+            client.send_message("42","/otr start");
+            assert_eq!(server.await.unwrap(),"/otr start");
+        }).await.unwrap();
+        client.disconnect();
+    }
 
     #[test]
     fn the_relay_url_keeps_a_path_and_an_own_port() {

@@ -4,7 +4,14 @@ version = "0.9.7-rc2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = []
+e2ee-otr = ["chat-crypto/otr"]
+# Binaries with this feature link AGPL-3.0 libsignal; see docs/encryption.md.
+e2ee-signal = ["chat-crypto/signal"]
+
 [dependencies]
+chat-crypto = { path = "crates/chat-crypto", default-features = false }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "system_fonts", "wayland", "x11"] }
 egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 tokio = { version = "1.37", features = ["full"] }
@@ -70,4 +77,5 @@ zbus = { version = "4", default-features = false, features = ["tokio"] }
 winresource = "0.1"
 
 [dev-dependencies]
+tempfile = "3"
 ttf-parser = "0.24"

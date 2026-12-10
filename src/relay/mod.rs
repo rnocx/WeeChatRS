@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod encryption;
 pub mod irc;
 pub mod models;
 pub mod presence;
